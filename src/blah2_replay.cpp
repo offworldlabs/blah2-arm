@@ -132,7 +132,7 @@ int main(int argc, char **argv)
   tree["process"]["ambiguity"]["delayMax"] >> delayMax;
   tree["process"]["ambiguity"]["dopplerMin"] >> dopplerMin;
   tree["process"]["ambiguity"]["dopplerMax"] >> dopplerMax;
-  fftw_plan_with_nthreads(blah2::kBackStageThreads);
+  fftw_plan_with_nthreads(blah2::kAmbiguityThreads);
   Ambiguity ambiguity(delayMin, delayMax, dopplerMin, dopplerMax, fs, nSamples,
     true, dopplerWindow);
 
