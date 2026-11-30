@@ -14,7 +14,8 @@ retina-telemetry can send them to the server. Configured by `process.iqCache`
 | The reader | `python/blah2_iq.py`, one file, needs only numpy. Consumers copy it. |
 | Tests | `test/unit/data/TestIqCache.cpp`, `test/unit/data/TestTuningLog.cpp`, and the cross-process `test/shm/run.sh` |
 
-Status: writer and reader built, tested and measured on a node (below). Not yet
+Status: writer and reader built, tested, measured and soaked for 6 h on a node
+(below), and replay reproduces the live output exactly. Not yet
 wired into any consumer, and the retina-node changes they need are not made.
 
 ## Why shared memory
@@ -318,6 +319,37 @@ after each burst.
   writes do not take RAM from the radar. MemAvailable fell about 25-30 MB per
   reader process.
 
+### Six-hour soak, owl-ded9, 2026-11-30
+
+`blah2:iqcache-0ee08aa`, the branch with main merged in (so including PR #87's
+single-thread Ambiguity), `nCpi: 48`, the same config as above. Two readers ran
+throughout: a scanner reading every new frame, and a saver writing the newest
+20 frames to `/data` with an `fsync` per frame every 10 minutes. Sampled every
+30 s for 6.0 h.
+
+| Half hour from start | 0-0.5 | 1.0-1.5 | 2.0-2.5 | 3.0-3.5 | 4.5-5.0 | 5.5-6.0 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Throughput (CPI/s) | 2.000 | 2.000 | 2.000 | 2.000 | 2.000 | 2.000 |
+| blah2 CPU (% of one core) | 82% | 82% | 82% | 82% | 82% | 82% |
+| blah2 RSS | 556 MB | 556 MB | 556 MB | 556 MB | 556 MB | 556 MB |
+| Shmem | 458 MB | 458 MB | 458 MB | 458 MB | 458 MB | 458 MB |
+| MemAvailable, mean / min | 477 / 453 MB | 471 / 431 MB | 445 / 423 MB | 442 / 423 MB | 437 / 371 MB | 434 / 412 MB |
+
+- Real time held for the whole run: 2.0000 CPI/s overall, one blah2 process, no
+  restart, no OOM line in the kernel log.
+- The scanner read all 43,246 frames (the 46 readable at its start plus
+  2 CPI/s for 6 h), none lapped and none missed. The saver saved 36 of 36
+  bursts, 720 frames, none lapped, at 38-64 MB/s, at most 4.3 s a burst.
+- `iq_cache` averaged 12.7 ms (maximum 25.1 ms).
+- blah2's RSS and Shmem did not move by 1 MB, so the cache does not leak.
+  MemAvailable eased about 40 MB over the run and dipped to 371 MB once.
+  blah2 was not the cause. Its private memory (RssAnon) stayed at 187 MB, and
+  the readers' large RSS is the shared file, already counted in Shmem. After
+  the run, with the cache and readers gone, MemAvailable was 868 MB, within
+  about 20 MB of the starting level plus the 366 MiB file and the two readers.
+  So the drift was page cache, not memory lost.
+- blah2 CPU fell from about 110% to 82% because of PR #87, not the cache.
+
 ## Not done yet
 
 - **retina-node:** mount `/dev/shm:/dev/shm:ro` into each reader's container
@@ -353,6 +385,10 @@ same timestamps:
 
 No frame differed and no clutter filter failed.
 
+**Confirmed again on 2026-11-30** after main was merged in (PR #87 changed
+Ambiguity's thread count and batching): 120 of 120 maps byte-identical, 120 of
+120 detection sets identical (533 detections), and two replays identical.
+
 `blah2_replay` does it. It ships in the blah2 image beside `blah2`:
 
 ```bash
@@ -369,7 +405,7 @@ A frame whose clutter filter fails prints `filter_failed` and writes nothing,
 as live blah2 publishes nothing for it. Centroid's own "Detection dropped"
 message also goes to stdout, as it does in blah2; skip lines without `ok`.
 Replay is a test and investigation tool: one replay process takes about
-0.7 s per frame on a Pi 5 and a few hundred MB of RAM, so it is not for running
+0.5-0.7 s per frame on a Pi 5 and a few hundred MB of RAM, so it is not for running
 alongside the radar in production.
 
 `src/blah2_replay.cpp` repeats the chain in `src/blah2.cpp`: the same
