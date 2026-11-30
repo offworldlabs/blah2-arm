@@ -142,9 +142,20 @@ covers, is only ever held for the append itself.
 to 9 whose dB depends on the frequency band, while the event reports the gain
 reductions in dB and `systemGainDb`, the API's overall system gain. It also
 covers any gain change, including AGC if a node ever enables it. On owl-ded9
-(2026-11-20) it fires at startup, twice per tuner, so the log opens with
-duplicate entries. Whether it fires after a live retune is **not yet
-confirmed**; the `Config` and `Retune` entries are recorded regardless.
+it fires at startup, twice per tuner, so the log opens with duplicate entries.
+
+It also fires on a live retune. On owl-ded9 (2026-11-24) three retunes through
+`/capture/retune` (gain 22/22; `fc` 214 MHz; back to 213 MHz at 20/20) each
+logged a `Retune` entry with the right generation and values. The 8
+`GainEvent`s matched blah2's own `Gain change` log lines one for one,
+including intermediate states while the tuners moved. Two things for readers:
+
+- **`systemGainDb` moves with `fc`.** At the same 20 dB reduction it was
+  0.31 dB lower at 214 MHz than at 213 MHz, which the requested gains alone
+  do not show.
+- **A `GainEvent` can precede its `Retune` entry.** The callback fires while
+  the retune call is still running, and the `Retune` entry is written when the
+  call returns. Match them by time, not by order.
 
 **A frame's tuning** is the last `Config` or `Retune` entry at or before the
 frame's sample window, for `fc` and the requested gains, and the last
@@ -267,13 +278,45 @@ owl-ded9, 2026-11-22, commit `8426e14`, `nCpi: 48`, `fs` 2 MHz, `cpi` 0.5 s,
 **Scaling with more readers.** blah2 does no work per reader and the file does
 not grow, so extra readers cost only their own CPU and RAM and the memory
 bandwidth of the bytes they touch: 32 MB/s for a reader copying every CPI, or
-160 MB per 20-CPI burst. One full-rate reader was not measurable; more are not
-yet measured. The first sign of saturation would be `extract_buffer` and
-`clutter_filter` rising. Readers should prefer `save()` to `read()` when writing
-to disk, and touch only the samples they need. The deadline is per reader and
-does not change with their number. A reader saving W frames to a card that
-writes S MB/s must satisfy W × (1 + 16 / S) ≤ 46 to finish before the oldest is
-lapped, about 25 CPIs at an assumed 20 MB/s.
+160 MB per 20-CPI burst. Three readers at once were not measurable (below). The
+first sign of saturation would be `extract_buffer` and `clutter_filter` rising.
+Readers should prefer `save()` to `read()` when writing to disk, and touch only
+the samples they need. Each reader process costs about 25-30 MB of RAM of its
+own (a Python interpreter and numpy).
+
+**Saving to the SD card.** A reader saving oldest first has, for the frame at
+position k from the oldest, k + 1 CPIs of time before blah2 overwrites it. So
+every readable frame can be saved whenever the card writes faster than the
+radar produces data, 16 MB/s at the fleet config. Below that rate a save loses
+its oldest frames. The deadline is per reader and does not change with their
+number.
+
+### Saving to the SD card, owl-ded9, 2026-11-24
+
+`blah2:iqcache-replay` (the branch plus `blah2_replay`), `nCpi: 48`, the same
+config as above. 5-minute windows. Savers wrote each frame to its own file on
+`/data` (the SD card's ext4 partition) with an `fsync`, then deleted the files
+after each burst.
+
+| | no readers | 1 saver, 20 frames / 60 s | scanner + 2 savers, 20 frames / 60 s each, staggered | 1 saver, whole ring / 90 s |
+| --- | --- | --- | --- | --- |
+| Throughput (CPI/s) | 2.001 | 1.998 | 2.001 | 2.002 |
+| blah2 CPU (% of one core) | 110.2% | 110.1% | 110.2% | 110.1% |
+| `iq_cache` stage | 13.9 ms | 14.1 ms | 15.4 ms | 13.7 ms |
+| `clutter_filter` | 165.5 ms | 165.4 ms | 168.9 ms | 166.1 ms |
+| `ambiguity_processing` | 173.3 ms | 171.9 ms | 175.2 ms | 174.9 ms |
+| MemAvailable, mean / min | 475 / 458 MB | 455 / 432 MB | 391 / 367 MB | 451 / 435 MB |
+| Dirty, max | 1 MB | 4 MB | 8 MB | 5 MB |
+| Frames lapped | | 0 of 120 | 0 of 926 | 0 of 184 |
+
+- Saving cost blah2 nothing measurable, even with three readers at once.
+- The card wrote 30-63 MB/s with an `fsync` per frame, 2-4 times the 16 MB/s
+  the radar produces. The whole readable ring, 46 frames (368 MB, 23 s), saved
+  in 5.8-8.2 s with none lapped, every time.
+- The scanner copied all 706 frames it saw, none missed, busy 3.8 s in 5 min.
+- Saving with an `fsync` per frame keeps dirty page cache under 10 MB, so the
+  writes do not take RAM from the radar. MemAvailable fell about 25-30 MB per
+  reader process.
 
 ## Not done yet
 
@@ -284,23 +327,61 @@ lapped, about 25 CPIs at an assumed 20 MB/s.
   SD card's 24 GB), retina-telemetry.
 - **CI for the Python reader:** `test/shm/run.sh` needs numpy, which the build
   image does not have, so it is run by hand for now.
-- **A live retune**, to confirm `GainEvent` fires after one.
+- **`refresh()` while blah2 restarts.** If the file is missing or still
+  initialising, `refresh()` raises (`FileNotFoundError` or `LayoutError`) and
+  leaves the reader closed. A long-running reader has to catch that and retry.
+  The reader API should handle it itself.
 
 ## Replay reproduces the live output
 
 Each CPI's map and detections depend only on that CPI's samples and the config.
 No processing stage carries state between CPIs, every FFTW plan uses
 `FFTW_ESTIMATE`, and the thread counts are fixed in code. So a cached frame run
-offline through the same chain reproduces the live output. On the same blah2
-image on a Pi 5, expect a bit-for-bit match. The header carries the config and
-image tag replay needs.
+offline through the same chain reproduces the live output. The header carries
+the config and image tag replay needs.
+
+**Confirmed on owl-ded9, 2026-11-24**, replaying with `blah2_replay` on the same
+image as the live radar, against the map and detections blah2-api served at the
+same timestamps:
+
+| Check | Result |
+| --- | --- |
+| Map JSON, replay vs live | 138 of 138 byte-identical |
+| Detections, replay vs live (delay, Doppler, SNR) | 134 of 134 frames identical, 911 detections |
+| Raw complex map, replay vs replay | 60 of 60 bit-identical |
+| Raw complex map, `OPENBLAS_NUM_THREADS=1` vs default (4) | 60 of 60 bit-identical |
+
+No frame differed and no clutter filter failed.
+
+`blah2_replay` does it. It ships in the blah2 image beside `blah2`:
+
+```bash
+# frames saved by blah2_iq.IqCache.save(), one file per CPI, named <timestamp>.iq;
+# config.yml is the header's config text (IqCache.config_text)
+/opt/blah2/bin/blah2_replay config.yml outdir frames/*.iq
+```
+
+For each frame it writes `<timestamp>.map.json` and `<timestamp>.detection.json`,
+the same strings blah2 sends to blah2-api, and prints `<timestamp> ok
+<nDetections> <hash>`. The hash covers the map's raw complex values, so two
+replays can be compared bit for bit, not just to the JSON's two decimal places.
+A frame whose clutter filter fails prints `filter_failed` and writes nothing,
+as live blah2 publishes nothing for it. Centroid's own "Detection dropped"
+message also goes to stdout, as it does in blah2; skip lines without `ok`.
+Replay is a test and investigation tool: one replay process takes about
+0.7 s per frame on a Pi 5 and a few hundred MB of RAM, so it is not for running
+alongside the radar in production.
+
+`src/blah2_replay.cpp` repeats the chain in `src/blah2.cpp`: the same
+construction order, FFTW thread counts and stage order. A change to one must
+be made to the other.
 
 Conditions and limits:
 
 - **Hardware and build.** Off the Pi 5, or on a different build, expect very
-  close output. Cells near the CFAR threshold can flip. The clutter filter's
-  solve runs on OpenBLAS, which defaults to one thread per core, and
-  bit-identity across thread counts is unverified.
+  close output, not identical: cells near the CFAR threshold can flip. The
+  OpenBLAS thread count does not matter (above), but other CPUs, compilers and
+  library versions are untested.
 - **Not reproduced:** retina-tracker (it keeps state across CPIs), ADS-B truth
   (a live external feed), blah2-api's max-hold (a rolling 20-frame window) and
   the timing figures. retina-telemetry sends tracks and ADS-B tags per CPI, but
