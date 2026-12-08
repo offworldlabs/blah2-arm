@@ -43,6 +43,15 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
         + std::to_string(port_capture));
       httplib::Result res = cli.Get("/capture");
 
+      // No answer (the API is restarting or down) leaves res null, and
+      // reading it crashed blah2 on every API restart. Keep the current state
+      // until the API answers again, as the retune thread below already does.
+      if (!res || res->status != 200)
+      {
+        sleep(1);
+        continue;
+      }
+
       // if capture status changed
       if ((res->body == "true") != saveIq)
       {
