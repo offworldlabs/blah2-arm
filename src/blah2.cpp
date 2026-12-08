@@ -3,8 +3,10 @@
 /// @author 30hours
 
 #include "capture/Capture.h"
+#include "data/IqCache.h"
 #include "data/IqData.h"
 #include "data/Map.h"
+#include "data/TuningLog.h"
 #include "data/Detection.h"
 #include "data/meta/Timing.h"
 #include "process/ambiguity/Ambiguity.h"
@@ -38,6 +40,7 @@
 
 Capture *CAPTURE_POINTER = NULL;
 TuneState g_tuneState;
+TuningLog g_tuningLog;
 
 void signal_callback_handler(int signum);
 void getopt_print_help();
@@ -99,6 +102,33 @@ int main(int argc, char **argv)
     std::cout << "Error: process.detection: " << detectionConfigError << std::endl;
     exit(1);
   }
+  // IQ cache, see docs/iq-cache.md. Off (0 CPIs) when absent.
+  int64_t iqCacheNCpi = 0;
+  std::string iqCachePath = iqshm::kDefaultPath;
+  if (tree["process"].has_child("iqCache"))
+  {
+    if (tree["process"]["iqCache"].has_child("path"))
+    {
+      tree["process"]["iqCache"]["path"] >> iqCachePath;
+    }
+    bool iqCacheEnable = false;
+    tree["process"]["iqCache"]["enable"] >> iqCacheEnable;
+    if (iqCacheEnable)
+    {
+      tree["process"]["iqCache"]["nCpi"] >> iqCacheNCpi;
+      if (iqCacheNCpi < iqshm::kMinSlots || iqCacheNCpi > 10000)
+      {
+        std::cout << "Error: process.iqCache.nCpi must be between " << iqshm::kMinSlots
+          << " and 10000, not " << iqCacheNCpi << std::endl;
+        exit(1);
+      }
+    }
+  }
+  // Off: delete any earlier file, or tmpfs holds its RAM until reboot.
+  if (iqCacheNCpi == 0 && IqCache::remove(iqCachePath))
+  {
+    std::cout << "IQ cache off: removed " << iqCachePath << std::endl;
+  }
 
   // setup capture
   uint32_t fs, fc;
@@ -137,13 +167,58 @@ int main(int argc, char **argv)
   IqData *buffer1 = new IqData((int) (tCpi*tBuffer*fs));
   IqData *buffer2 = new IqData((int) (tCpi*tBuffer*fs));
 
+  // setup process CPI
+  uint32_t nSamples = fs * tCpi;
+
+  // Before capture opens the SDR, so a failure leaves the device untouched.
+  std::unique_ptr<IqCache> iqCache;
+  if (iqCacheNCpi > 0)
+  {
+    IqCache::Run run;
+    run.path = iqCachePath;
+    run.fs = fs;
+    run.cpi = tCpi;
+    run.runId = current_time_ms();
+    const char *image = std::getenv("BLAH2_IMAGE");
+    run.imageTag = image != nullptr ? image : "";
+    run.configText = contents;
+    try
+    {
+      iqCache = std::make_unique<IqCache>(static_cast<uint32_t>(iqCacheNCpi), nSamples, run);
+    }
+    catch (const std::exception &e)
+    {
+      std::cout << "Error: " << e.what() << std::endl;
+      exit(1);
+    }
+    std::cout << "IQ cache: " << iqCacheNCpi << " CPIs, "
+      << iqCache->get_total_bytes() / (1024 * 1024) << " MiB at " << iqCachePath << std::endl;
+  }
+  // Tuning log baseline. Gain keys are the RSPduo's; other devices log fc alone.
+  {
+    int32_t gainReductionA = 0, gainReductionB = 0, lnaState = 0;
+    c4::yml::NodeRef device = tree["capture"]["device"];
+    if (device.has_child("gainReduction") && device["gainReduction"].num_children() == 2)
+    {
+      device["gainReduction"][0] >> gainReductionA;
+      device["gainReduction"][1] >> gainReductionB;
+    }
+    if (device.has_child("lnaState"))
+    {
+      device["lnaState"] >> lnaState;
+    }
+    g_tuningLog.set_config(current_time_ms(), fc, gainReductionA, gainReductionB, lnaState);
+  }
+  if (iqCache)
+  {
+    IqCache *cache = iqCache.get();
+    g_tuningLog.attach([cache](const TuningLog::Entry &entry) { cache->append_tuning(entry); });
+  }
+
   // run capture
   std::thread t1([&]{capture->process(buffer1, buffer2,
     tree["capture"]["device"], ip_capture, port_capture, verbose);
   });
-
-  // setup process CPI
-  uint32_t nSamples = fs * tCpi;
 
   // Slots in flight between the two processing stages. Two is enough for full
   // overlap: the front stage fills one while the back stage drains the other,
@@ -253,6 +328,8 @@ int main(int argc, char **argv)
   // Front stage: pull a CPI out of the capture buffers and clutter filter it.
   // This is the slow half, so it sets the throughput of the whole radar.
   std::thread t2([&]{
+      bool iqCacheInexactReported = false;
+
       while (true)
       {
         blah2::CpiSlot *slot = freeSlots.pop();
@@ -290,6 +367,19 @@ int main(int argc, char **argv)
         if (slot->fcChanged)
         {
           slot->fc = g_tuneState.currentFc.load();
+        }
+
+        // Here, before the clutter filter overwrites y and ambiguity drains x.
+        if (iqCache)
+        {
+          if (!iqCache->write(*slot->x, *slot->y, slot->time[0] / 1000)
+            && !iqCacheInexactReported)
+          {
+            iqCacheInexactReported = true;
+            std::cerr << "Warning: IQ cache rounded or clipped samples to fit int16; "
+              << "such frames are counted as inexact" << std::endl;
+          }
+          timing_helper(slot->timingName, slot->timingTime, slot->time, "iq_cache");
         }
 
         // clutter filter

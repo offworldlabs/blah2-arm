@@ -170,6 +170,7 @@ RUN ldconfig
 
 # Copy the compiled binary from build stage
 COPY --from=blah2 /blah2/bin/blah2 /opt/blah2/bin/blah2
+COPY --from=blah2 /opt/blah2/bin/blah2_replay /opt/blah2/bin/blah2_replay
 
 # Copy SDRplay restart script (requires pid:host at runtime)
 COPY sdrplay-restart.sh /opt/blah2/sdrplay-restart.sh

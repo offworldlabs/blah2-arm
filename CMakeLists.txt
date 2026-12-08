@@ -53,9 +53,11 @@ add_executable(blah2
   src/process/spectrum/SpectrumAnalyser.cpp
   src/process/meta/HammingNumber.cpp
   src/process/utility/Socket.cpp
+  src/data/IqCache.cpp
   src/data/IqData.cpp
   src/data/Map.cpp
   src/data/Detection.cpp
+  src/data/TuningLog.cpp
   src/data/meta/Timing.cpp
 )
 
@@ -71,6 +73,28 @@ target_link_libraries(blah2 PRIVATE
   sdrplay
 )
 target_include_directories(blah2 PRIVATE RAPIDJSON_INCLUDE_DIRS "rapidjson/allocators.h")
+
+# Offline replay of IQ cache frames, shipped beside blah2. See docs/iq-cache.md.
+add_executable(blah2_replay
+  src/blah2_replay.cpp
+  src/process/ambiguity/Ambiguity.cpp
+  src/process/clutter/WienerHopf.cpp
+  src/process/detection/CfarDetector1D.cpp
+  src/process/detection/Centroid.cpp
+  src/process/detection/Interpolate.cpp
+  src/process/spectrum/SpectrumAnalyser.cpp
+  src/process/meta/HammingNumber.cpp
+  src/data/IqData.cpp
+  src/data/Map.cpp
+  src/data/Detection.cpp
+)
+target_link_libraries(blah2_replay PRIVATE
+  Threads::Threads
+  ryml::ryml
+  armadillo
+  fftw3
+  fftw3_threads
+)
 
 # unit tests
 add_executable(testAmbiguity
@@ -217,6 +241,31 @@ target_link_libraries(testIqData PRIVATE
 set_target_properties(testIqData PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testIqCache
+  test/unit/data/TestIqCache.cpp
+  src/data/IqCache.cpp
+  src/data/IqData.cpp
+  src/data/TuningLog.cpp
+)
+# armadillo is linked only to pick up the vcpkg include path, which is
+# where rapidjson lives; RAPIDJSON_INCLUDE_DIRS is NOTFOUND in this build.
+target_link_libraries(testIqCache PRIVATE
+  armadillo
+  Threads::Threads
+)
+set_target_properties(testIqCache PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
+add_executable(testTuningLog
+  test/unit/data/TestTuningLog.cpp
+  src/data/TuningLog.cpp
+)
+target_link_libraries(testTuningLog PRIVATE
+  Threads::Threads
+)
+set_target_properties(testTuningLog PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 add_executable(testSpectrumFold
   test/unit/process/spectrum/TestSpectrumFold.cpp
   src/process/spectrum/SpectrumAnalyser.cpp
@@ -235,6 +284,8 @@ set_target_properties(testSpectrumFold PROPERTIES
 # TODO: Unsure if will be using CTest.
 add_test(NAME testSpectrumFold COMMAND testSpectrumFold)
 add_test(NAME testIqData COMMAND testIqData)
+add_test(NAME testIqCache COMMAND testIqCache)
+add_test(NAME testTuningLog COMMAND testTuningLog)
 add_test(NAME testAmbiguity COMMAND testAmbiguity)
 add_test(NAME testClutterFft COMMAND testClutterFft)
 add_test(NAME testJsonKm COMMAND testJsonKm)

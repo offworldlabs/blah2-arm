@@ -58,9 +58,11 @@ add_executable(blah2
   src/process/spectrum/SpectrumAnalyser.cpp
   src/process/meta/HammingNumber.cpp
   src/process/utility/Socket.cpp
+  src/data/IqCache.cpp
   src/data/IqData.cpp
   src/data/Map.cpp
   src/data/Detection.cpp
+  src/data/TuningLog.cpp
   src/data/meta/Timing.cpp
 )
 
@@ -78,6 +80,28 @@ target_link_libraries(blah2 PRIVATE
   hackrf
 )
 target_include_directories(blah2 PRIVATE RAPIDJSON_INCLUDE_DIRS "rapidjson/allocators.h")
+
+# Offline replay of IQ cache frames, shipped beside blah2. See docs/iq-cache.md.
+add_executable(blah2_replay
+  src/blah2_replay.cpp
+  src/process/ambiguity/Ambiguity.cpp
+  src/process/clutter/WienerHopf.cpp
+  src/process/detection/CfarDetector1D.cpp
+  src/process/detection/Centroid.cpp
+  src/process/detection/Interpolate.cpp
+  src/process/spectrum/SpectrumAnalyser.cpp
+  src/process/meta/HammingNumber.cpp
+  src/data/IqData.cpp
+  src/data/Map.cpp
+  src/data/Detection.cpp
+)
+target_link_libraries(blah2_replay PRIVATE
+  Threads::Threads
+  ryml::ryml
+  armadillo
+  fftw3
+  fftw3_threads
+)
 
 # unit tests
 add_executable(testAmbiguity
