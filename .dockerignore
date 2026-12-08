@@ -8,4 +8,5 @@ bin/*
 **/*.o
 **/*.a
 **/*.so
-.DS_Storesave/
+.DS_Store
+save/
