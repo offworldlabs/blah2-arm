@@ -17,14 +17,15 @@ private:
     /// @brief Common io_context for all socket objects.
     static asio::io_context io_context;
 
-    /// @brief Common MTU size for all socket objects.
-    static const uint32_t MTU;
-
     /// @brief The ASIO endpoint.
     asio::ip::tcp::endpoint endpoint;
 
     /// @brief The ASIO socket.
     asio::ip::tcp::socket socket;
+
+    /// @brief True from a failed send until the next successful one, so a
+    /// dead connection logs once rather than once per frame.
+    bool failing = false;
 
 public:
     /// @brief Constructor for Socket.
@@ -37,10 +38,12 @@ public:
     /// @return Void.
     ~Socket();
 
-    /// @brief Helper function to send data in chunks.
+    /// @brief Send one complete frame.
+    /// @details Writes every byte or reports failure: a frame is never
+    /// silently truncated. Errors are logged once per outage, not per frame.
     /// @param data String of complete data to send.
-    /// @return Void.
-    void sendData(const std::string& data);
+    /// @return True if the whole frame was written.
+    bool sendData(const std::string& data);
 
 };
 
