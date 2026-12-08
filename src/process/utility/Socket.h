@@ -10,6 +10,7 @@
 #include <string>
 #include <cstdint>
 #include <asio.hpp>
+#include <chrono>
 
 class Socket 
 {
@@ -25,6 +26,13 @@ private:
 
     /// @brief The ASIO socket.
     asio::ip::tcp::socket socket;
+
+    /// @brief When the last reconnect was attempted, to try at most once a second.
+    std::chrono::steady_clock::time_point lastAttempt{};
+
+    /// @brief Reopen a dropped connection, at most once a second.
+    /// @return True if the socket is connected afterwards.
+    bool reconnect();
 
 public:
     /// @brief Constructor for Socket.

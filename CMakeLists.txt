@@ -229,6 +229,17 @@ target_link_libraries(testStageOrder PRIVATE
 set_target_properties(testStageOrder PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testSocketReconnect
+  test/unit/process/utility/TestSocketReconnect.cpp
+  src/process/utility/Socket.cpp
+)
+target_link_libraries(testSocketReconnect PRIVATE
+  Threads::Threads
+  asio::asio
+)
+set_target_properties(testSocketReconnect PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 add_executable(testIqData
   test/unit/data/TestIqData.cpp
   src/data/IqData.cpp
