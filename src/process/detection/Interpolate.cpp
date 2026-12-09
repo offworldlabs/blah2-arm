@@ -5,6 +5,23 @@
 #include <stdint.h>
 #include <algorithm>
 
+// Fit a parabola through three SNRs around a peak (s[1] >= s[0], s[2]) and
+// return the peak's offset from the middle bin, in bins, and its height. False
+// when the fit is undefined: a flat top gives 0/0 and a zero-magnitude cell
+// gives -inf, and either would put NaN into the detection JSON.
+static bool parabolic_peak(const double s[3], double &offset, double &peak)
+{
+  const double denominator = s[0] - 2 * s[1] + s[2];
+  if (!std::isfinite(s[0]) || !std::isfinite(s[1]) || !std::isfinite(s[2])
+      || denominator == 0)
+  {
+    return false;
+  }
+  offset = (s[0] - s[2]) / (2 * denominator);
+  peak = s[1] - ((s[0] - s[2]) * offset) / 4;
+  return std::isfinite(offset) && std::isfinite(peak);
+}
+
 // constructor
 Interpolate::Interpolate(bool _doDelay, bool _doDoppler)
 {
@@ -53,12 +70,17 @@ std::unique_ptr<Detection> Interpolate::process(Detection *x, Map<std::complex<d
       // check detection has peak SNR of neighbours
       if (intSnr[1] < intSnr[0] || intSnr[1] < intSnr[2])
       {
-          std::cout << "Detection dropped (SNR of peak lower)" << std::endl;
           continue;
       }
-      intDelay = (intSnr[0]-intSnr[2])/(2*(intSnr[0]-(2*intSnr[1])+intSnr[2]));
-      intSnrDelay = intSnr[1] - (((intSnr[0]-intSnr[2])*intDelay)/4);
-      intDelay = delay[i] + intDelay;
+      if (parabolic_peak(intSnr, intDelay, intSnrDelay))
+      {
+        intDelay = delay[i] + intDelay;
+      }
+      else
+      {
+        intDelay = delay[i];
+        intSnrDelay = snr[i];
+      }
     }
     // interpolate in Doppler
     if (doDoppler)
@@ -76,9 +98,15 @@ std::unique_ptr<Detection> Interpolate::process(Detection *x, Map<std::complex<d
       {
           continue;
       }
-      intDoppler = (intSnr[0]-intSnr[2])/(2*(intSnr[0]-(2*intSnr[1])+intSnr[2]));
-      intSnrDelay = intSnr[1] - (((intSnr[0]-intSnr[2])*intDoppler)/4);
-      intDoppler = doppler[i] + ((indexDoppler[1]-indexDoppler[0])*intDoppler);
+      if (parabolic_peak(intSnr, intDoppler, intSnrDoppler))
+      {
+        intDoppler = doppler[i] + ((indexDoppler[1]-indexDoppler[0])*intDoppler);
+      }
+      else
+      {
+        intDoppler = doppler[i];
+        intSnrDoppler = snr[i];
+      }
     }
     // store interpolated detections
     delay2.push_back(intDelay);
