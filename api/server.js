@@ -627,7 +627,10 @@ async function fetchFromTar1090AndExtrapolate(clientDetectionTs) {
       alt_baro: ac.alt_baro,
       gs: ac.gs,
       track: ac.track,
-      geom_rate: ac.geom_rate
+      // Both rates: verticalRate() prefers geom_rate, which neither ADS-B
+      // source supplies, and falls back to baro_rate, which both do.
+      geom_rate: ac.geom_rate,
+      baro_rate: ac.baro_rate
     };
   }
 
