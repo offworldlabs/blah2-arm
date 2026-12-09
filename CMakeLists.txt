@@ -229,6 +229,12 @@ target_link_libraries(testStageOrder PRIVATE
 set_target_properties(testStageOrder PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testPeakHold
+  test/unit/capture/TestPeakHold.cpp
+)
+set_target_properties(testPeakHold PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 add_executable(testIqData
   test/unit/data/TestIqData.cpp
   src/data/IqData.cpp

@@ -1,4 +1,5 @@
 #include "RspDuo.h"
+#include "PeakHold.h"
 #include "data/TuningLog.h"
 
 #include <stdbool.h>
@@ -816,12 +817,7 @@ unsigned int reset, void *cbContext)
   // peak so it accumulates across every callback until get_peak_dbfs() reads
   // and resets it
   {
-    short blockPeak = 0;
-    for (i = 0; i < numSamples; i++)
-    {
-      blockPeak = std::max({blockPeak, (short)std::abs(xi[i]),
-        (short)std::abs(xq[i])});
-    }
+    const short blockPeak = block_peak_magnitude(xi, xq, numSamples);
     short prev = peak_hold_a_fg.load();
     while (blockPeak > prev
       && !peak_hold_a_fg.compare_exchange_weak(prev, blockPeak)) {}
@@ -891,12 +887,7 @@ unsigned int reset, void *cbContext)
   // track peak sample magnitude for the live dBFS readout — see the
   // matching block in stream_a_callback for details
   {
-    short blockPeak = 0;
-    for (i = 0; i < numSamples; i++)
-    {
-      blockPeak = std::max({blockPeak, (short)std::abs(xi[i]),
-        (short)std::abs(xq[i])});
-    }
+    const short blockPeak = block_peak_magnitude(xi, xq, numSamples);
     short prev = peak_hold_b_fg.load();
     while (blockPeak > prev
       && !peak_hold_b_fg.compare_exchange_weak(prev, blockPeak)) {}
