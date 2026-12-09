@@ -1,5 +1,6 @@
 #include "RspDuo.h"
 #include "data/TuningLog.h"
+#include "process/utility/TuneState.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -848,13 +849,17 @@ unsigned int reset, void *cbContext)
     buffer_16_ar[j++] = xq[i];
   }
 
-  // write data to IqData
+  // write data to IqData, unless a retune is under way: those samples
+  // straddle the old and new tunings (see TuneState::retuning)
   buffer1->lock();
   buffer2->lock();
-  for (i = 0; i < numSamples*4; i+=4)
+  if (!g_tuneState.retuning.load())
   {
-    buffer1->push_back({(double)buffer_16_ar[i], (double)buffer_16_ar[i+1]});
-    buffer2->push_back({(double)buffer_16_ar[i+2], (double)buffer_16_ar[i+3]});
+    for (i = 0; i < numSamples*4; i+=4)
+    {
+      buffer1->push_back({(double)buffer_16_ar[i], (double)buffer_16_ar[i+1]});
+      buffer2->push_back({(double)buffer_16_ar[i+2], (double)buffer_16_ar[i+3]});
+    }
   }
   buffer1->unlock();
   buffer2->unlock();

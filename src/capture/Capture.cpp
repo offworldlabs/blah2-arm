@@ -95,16 +95,35 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
           ++retuneAttempts;
 
           bool fcChanged = false;
-          if (device->retune(newFc, newGainA, newGainB, newLnaState, fcChanged))
+          // The device applies the change while retune() is still running
+          // (tuner A, then tuner B), so samples that arrive meanwhile
+          // straddle the two tunings. The capture callback drops them while
+          // this is set.
+          g_tuneState.retuning.store(true);
+          bool retuned = device->retune(newFc, newGainA, newGainB,
+            newLnaState, fcChanged);
+          // Samples left in the rings were taken before the retune began.
+          // Drop them, then end the retune window and raise the fc latch
+          // under the same locks, so the first CPI extracted afterwards is
+          // built only from samples taken after the retune.
+          buffer1->lock();
+          buffer2->lock();
+          buffer1->clear();
+          buffer2->clear();
+          if (retuned && fcChanged)
+          {
+            g_tuneState.currentFc.store(newFc);
+            g_tuneState.fcChanged.store(true);
+          }
+          g_tuneState.retuning.store(false);
+          buffer2->unlock();
+          buffer1->unlock();
+
+          if (retuned)
           {
             lastAppliedRetuneGeneration = generation;
             retuneAttempts = 0;
             fc = newFc;
-            if (fcChanged)
-            {
-              g_tuneState.currentFc.store(newFc);
-              g_tuneState.fcChanged.store(true);
-            }
             auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch()).count();
             g_tuningLog.add_retune(static_cast<uint64_t>(now), generation, newFc,

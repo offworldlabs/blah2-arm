@@ -157,6 +157,14 @@ including intermediate states while the tuners moved. Two things for readers:
 - **A `GainEvent` can precede its `Retune` entry.** The callback fires while
   the retune call is still running, and the `Retune` entry is written when the
   call returns. Match them by time, not by order.
+- **No frame mixes the two tunings.** The tuners change while the retune
+  call is still running, so blah2 drops the samples that arrive during the
+  call, and when it returns it also drops those already in its capture
+  buffers. The first frame after a retune holds only samples taken after it,
+  and the frames on either side are not contiguous: the gap is the length of
+  the retune call plus up to one CPI (about 1.5-1.7 s between frames for a
+  gain retune on owl-ded9, against 0.5 s normally). A failed retune leaves
+  the same gap.
 
 **A frame's tuning** is the last `Config` or `Retune` entry at or before the
 frame's sample window, for `fc` and the requested gains, and the last
