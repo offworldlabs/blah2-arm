@@ -324,6 +324,9 @@ app.listen(PORT, HOST, () => {
 
 // tcp listener map
 const server_map = net.createServer((socket)=>{
+  // A peer that dies abruptly resets the connection, which arrives as an
+  // 'error' event; unhandled, Node throws it and the whole API exits.
+  socket.on("error", (err) => console.error(`map socket error: ${err.message}`));
     socket.on("data",(msg)=>{
         // Test the chunk's last character, never the accumulated buffer's.
         // `data_map + s` is a lazy rope, and reading data_map's last character
@@ -347,6 +350,9 @@ server_map.listen(config.network.ports.map);
 // tcp listener detection
 let processingDetection = false;
 const server_detection = net.createServer((socket)=>{
+  // A peer that dies abruptly resets the connection, which arrives as an
+  // 'error' event; unhandled, Node throws it and the whole API exits.
+  socket.on("error", (err) => console.error(`detection socket error: ${err.message}`));
   socket.on("data", (msg)=>{
       data_detection += msg.toString();
       drainDetections();
@@ -409,6 +415,9 @@ server_detection.listen(config.network.ports.detection);
 
 // tcp listener timestamp
 const server_timestamp = net.createServer((socket)=>{
+  // A peer that dies abruptly resets the connection, which arrives as an
+  // 'error' event; unhandled, Node throws it and the whole API exits.
+  socket.on("error", (err) => console.error(`timestamp socket error: ${err.message}`));
   socket.on("data",(msg)=>{
     data_timestamp = data_timestamp + msg.toString();
     timestamp = data_timestamp;
@@ -422,6 +431,9 @@ server_timestamp.listen(config.network.ports.timestamp);
 
 // tcp listener timing
 const server_timing = net.createServer((socket)=>{
+  // A peer that dies abruptly resets the connection, which arrives as an
+  // 'error' event; unhandled, Node throws it and the whole API exits.
+  socket.on("error", (err) => console.error(`timing socket error: ${err.message}`));
   socket.on("data",(msg)=>{
     const s = msg.toString();
     data_timing += s;
@@ -439,6 +451,9 @@ server_timing.listen(config.network.ports.timing);
 
 // tcp listener iqdata metadata
 const server_iqdata = net.createServer((socket)=>{
+  // A peer that dies abruptly resets the connection, which arrives as an
+  // 'error' event; unhandled, Node throws it and the whole API exits.
+  socket.on("error", (err) => console.error(`iqdata socket error: ${err.message}`));
   socket.on("data",(msg)=>{
     const s = msg.toString();
     data_iqdata += s;
