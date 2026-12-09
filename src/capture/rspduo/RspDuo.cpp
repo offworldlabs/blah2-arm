@@ -77,6 +77,8 @@ static const double FULL_SCALE_NR = 32767.0;
 std::atomic<short> peak_hold_a_fg{0};
 std::atomic<short> peak_hold_b_fg{0};
 bool run_fg = true;
+// Set by the event callback when the SDK reports the receiver gone.
+std::atomic<bool> device_removed_fg{false};
 bool stats_fg = true;
 bool *capture_fg;
 std::ofstream* saveIqFileLocal;
@@ -259,6 +261,16 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
     }
     tick++;
     std::this_thread::sleep_for(std::chrono::milliseconds(TICK_MS));
+  }
+
+  // With the receiver gone no more samples arrive, but the rest of blah2 would
+  // keep running on nothing until the watchdog restarted the stack. Exit
+  // instead, so the container restarts and reopens the device straight away.
+  if (device_removed_fg.load())
+  {
+    std::cerr << "[RspDuo] Receiver removed: exiting so the container restarts" << std::endl;
+    uninitialise_device();
+    std::exit(1);
   }
 }
 
@@ -973,7 +985,11 @@ void *cbContext)
   }
 
   case sdrplay_api_DeviceRemoved:
+    // Only flag it: the callback must not call back into the SDK. The control
+    // loop in process() sees the flag, tears down and exits.
     std::cerr << "[RspDuo] Device removed" << std::endl;
+    device_removed_fg.store(true);
+    run_fg = false;
     break;
 
   default:
