@@ -612,8 +612,11 @@ void RspDuo::get_device()
     exit(1);
   }
 
-  // enable debug logging output
-  if ((err = sdrplay_api_DebugEnable(chosenDevice->dev, sdrplay_api_DbgLvl_Verbose)) != sdrplay_api_Success)
+  // SDRplay API logging, which lands in the host journal: errors only, unless
+  // BLAH2_VERBOSE asks for the API's verbose trace too.
+  const sdrplay_api_DbgLvl_t debugLevel =
+    stats_fg ? sdrplay_api_DbgLvl_Verbose : sdrplay_api_DbgLvl_Error;
+  if ((err = sdrplay_api_DebugEnable(chosenDevice->dev, debugLevel)) != sdrplay_api_Success)
   {
     std::cerr << "Error: Debug enable failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
