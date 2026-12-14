@@ -139,6 +139,23 @@ function get(route) {
   });
 }
 
+function startServer(cfgPath, env) {
+  const child = spawn(process.execPath, ['server.js', cfgPath],
+    { cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
+  child.stderrText = '';
+  child.stderr.on('data', (d) => { child.stderrText += d; process.stderr.write(`[server] ${d}`); });
+  child.closed = new Promise((resolve) => child.on('close', resolve));
+  return child;
+}
+
+// Resolves 'connected', or the error code a TCP connect fails with.
+function tcpConnect(host, port) {
+  return new Promise((resolve) => {
+    const s = net.createConnection(port, host, () => { s.destroy(); resolve('connected'); });
+    s.on('error', (e) => resolve(e.code));
+  });
+}
+
 function waitForServer(timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
@@ -197,9 +214,7 @@ location:
   const cfgPath = path.join(os.tmpdir(), `test_ingest_config_${process.pid}.yml`);
   fs.writeFileSync(cfgPath, cfg);
 
-  const server = spawn(process.execPath, ['server.js', cfgPath],
-    { cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
-  server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
+  let server = startServer(cfgPath, {});
 
   try {
     await waitForServer(10000);
@@ -286,8 +301,21 @@ location:
     }
     const tsRes = await get('/api/timestamp');
     check('/api/timestamp is text/plain', /^text\/plain\b/.test(tsRes.type || ''), tsRes.type);
+
+    // ---- listen addresses: only those set; an absent one is skipped, none bound is fatal ----
+    console.log('listen addresses:');
+    server.kill(); await server.closed;
+    server = startServer(cfgPath, { BLAH2_API_HOST: '127.0.0.1,192.0.2.1', BLAH2_INGEST_HOST: '127.0.0.1' });
+    await waitForServer(10000);
+    const got = { http: (await get('/')).body, api6: await tcpConnect('::1', API_PORT), ingest6: await tcpConnect('::1', PORTS.map) };
+    server.kill(); await server.closed;
+    got.skipped = server.stderrText.includes('API address 192.0.2.1 port 3000 skipped: EADDRNOTAVAIL');
+    server = startServer(cfgPath, { BLAH2_API_HOST: '192.0.2.1' });
+    got.aloneExit = await Promise.race([server.closed, new Promise((r) => setTimeout(r, 10000, 'running'))]);
+    check('listens only on the addresses set, skips an absent one, exits 1 when none binds', JSON.stringify(got)
+      === JSON.stringify({ http: 'Hello World', api6: 'ECONNREFUSED', ingest6: 'ECONNREFUSED', skipped: true, aloneExit: 1 }), JSON.stringify(got));
   } finally {
-    server.kill();
+    server.kill(); await server.closed;
     fs.unlinkSync(cfgPath);
   }
 
