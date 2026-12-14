@@ -38,6 +38,14 @@ The build environment consists of a docker-compose.yml file running the followin
 - The API middleware responsible for reading TCP ports for delay-Doppler map data, and exposing this on a REST API.
 - The web front-end displaying processed radar data.
 
+## Desktop nodes
+
+The images are built for linux/amd64 and linux/arm64, so the stack also runs on a desktop machine.
+
+- The blah2 runtime image carries the SDRplay API 3.15.2 library (`/usr/local/lib/libsdrplay_api.so.3.15`, linked as `.so.3`) and `/usr/local/bin/sdrplay_apiService` from `lib/sdrplay-3.15.2`, for its own architecture. On a Pi, a host library mounted over `.so.3` still takes precedence.
+- `/opt/blah2/wait-for-rspduo.sh` returns as soon as a USB device with vendor 1df7 is present. Until then it logs `no RSPduo found on USB (vendor 1df7), waiting` once a minute. `USB_SYSFS_ROOT` overrides the sysfs root (default `/sys/bus/usb/devices`).
+- The desktop compose in retina-node runs the service as an `sdrplay-api` container with `wait-for-rspduo.sh && exec sdrplay_apiService`.
+
 ## Usage
 
 Building the code using the following instructions; 
