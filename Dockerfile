@@ -5,7 +5,7 @@ LABEL org.opencontainers.image.source https://github.com/30hours/blah2
 WORKDIR /opt/blah2
 ADD lib lib
 
-# Install base dependencies (note: libfftw3-dev removed - building from source with NEON)
+# Install base dependencies (note: libfftw3-dev removed - building FFTW from source)
 RUN apt-get update && apt-get install -y \
     g++ \
     make \
@@ -32,22 +32,33 @@ RUN apt-get update && apt-get install -y \
     && apt-get clean -y \
     && rm -rf /var/lib/apt/lists/*
 
-# Build FFTW from source with ARM NEON optimizations (2-4x faster FFTs)
+# Build FFTW from source with SIMD (2-4x faster FFTs)
 # Building both double and single precision for flexibility
-# Uses generic ARMv8+SIMD target for portability across all 64-bit Pi models (3/4/5)
-RUN cd /tmp \
+# arm64: NEON on a generic ARMv8+SIMD target, portable across all 64-bit Pi models (3/4/5)
+# amd64: SSE2/AVX/AVX2 codelets, which FFTW picks at run time from the CPU, on an
+#   x86-64-v2 baseline, so the library still runs on CPUs without AVX
+# TARGETARCH is empty with the classic builder; dpkg gives the same name then
+ARG TARGETARCH
+RUN set -ex \
+    && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$arch" in \
+         arm64) simd="--enable-neon"; cflags="-O3 -march=armv8-a+simd" ;; \
+         amd64) simd="--enable-sse2 --enable-avx --enable-avx2"; cflags="-O3 -march=x86-64-v2" ;; \
+         *) echo "FFTW: unsupported architecture '$arch' (expected arm64 or amd64)" >&2; exit 1 ;; \
+       esac \
+    && cd /tmp \
     && curl -L http://www.fftw.org/fftw-3.3.10.tar.gz -o fftw-3.3.10.tar.gz \
     && tar xzf fftw-3.3.10.tar.gz \
     && cd fftw-3.3.10 \
-    # Build double-precision with NEON (what blah2 uses)
-    && ./configure --enable-shared --enable-threads --enable-neon --prefix=/usr/local \
-        CFLAGS="-O3 -march=armv8-a+simd" \
+    # Build double-precision (what blah2 uses)
+    && ./configure --enable-shared --enable-threads $simd --prefix=/usr/local \
+        CFLAGS="$cflags" \
     && make -j$(nproc) \
     && make install \
-    # Build single-precision with NEON (for safety/future use)
+    # Build single-precision (for safety/future use)
     && make clean \
-    && ./configure --enable-shared --enable-threads --enable-neon --enable-single --prefix=/usr/local \
-        CFLAGS="-O3 -march=armv8-a+simd" \
+    && ./configure --enable-shared --enable-threads $simd --enable-single --prefix=/usr/local \
+        CFLAGS="$cflags" \
     && make -j$(nproc) \
     && make install \
     && ldconfig \
@@ -61,6 +72,14 @@ ENV CXX=/usr/bin/g++
 RUN export PATH="/opt/vcpkg:${PATH}" \
     && git clone --branch 2026.06.24 https://github.com/microsoft/vcpkg /opt/vcpkg \
     && if [ "$(uname -m)" = "aarch64" ]; then export VCPKG_FORCE_SYSTEM_BINARIES=1; fi \
+    # Without DYNAMIC_ARCH, OpenBLAS tunes itself to the build machine's CPU, so an
+    # amd64 runner with AVX-512 would ship kernels that crash on CPUs without it.
+    # On amd64 it builds every kernel and picks one at run time instead.
+    && if [ "$(uname -m)" = "x86_64" ]; then \
+         printf 'if(PORT STREQUAL "openblas")\n    list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DDYNAMIC_ARCH=ON)\nendif()\n' \
+             >> /opt/vcpkg/triplets/x64-linux.cmake \
+         && cat /opt/vcpkg/triplets/x64-linux.cmake; \
+       fi \
     && /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics \
     && cd /opt/blah2/lib && vcpkg integrate install \
     && vcpkg install --clean-after-build
@@ -80,14 +99,14 @@ RUN export ARCH=$(uname -m) \
     && cd /opt/blah2/lib/sdrplay-${VER} \
     && chmod +x SDRplay_RSP_API-Linux-${VER}.run \
     && ./SDRplay_RSP_API-Linux-${VER}.run --noexec --target /opt/blah2/lib/sdrplay-${VER}/extract \
-
-
     # Then manually copy the files to the target location
     && cp -r /opt/blah2/lib/sdrplay-${VER}/extract/* /opt/blah2/lib/sdrplay-${VER}/ \
-
     && cp ${ARCH}/libsdrplay_api.so.${MAJVER} /usr/local/lib/libsdrplay_api.so.${MAJVER} \
     && cp inc/* /usr/local/include \
-    && chmod 644 /usr/local/lib/libsdrplay_api.so.${MAJVER} 
+    && chmod 644 /usr/local/lib/libsdrplay_api.so.${MAJVER} \
+    # The API service too, for hosts that run it as a container
+    && cp ${ARCH}/sdrplay_apiService /usr/local/bin/sdrplay_apiService \
+    && chmod 755 /usr/local/bin/sdrplay_apiService
 
 
 FROM blah2_env as blah2
@@ -107,6 +126,8 @@ RUN set -ex \
     && cmake -S .. --preset prod-release \
         -DCMAKE_PREFIX_PATH=$(echo /opt/blah2/lib/vcpkg_installed/*/share) \
     && cd prod-release \
+    && echo "==== Compile flags: ====" \
+    && grep CXX_FLAGS CMakeFiles/blah2.dir/flags.make \
     && make \
     && echo "==== Binary location: ====" \
     && ls -l /opt/blah2/bin/blah2 \
@@ -150,14 +171,16 @@ LABEL maintainer="Jehan <jehan.azad@gmail.com>"
 LABEL org.opencontainers.image.source https://github.com/30hours/blah2
 
 # Install only runtime dependencies (no dev packages, no compilers)
-# Note: libfftw3-double3 removed - using NEON-optimized build from source
+# Note: libfftw3-double3 removed - using the FFTW build from source
+# libusb-1.0-0 is for sdrplay_apiService
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgfortran5 \
+    libusb-1.0-0 \
     procps \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy NEON-optimized FFTW libraries from build stage
+# Copy SIMD-optimized FFTW libraries from build stage
 COPY --from=blah2_env /usr/local/lib/libfftw3.so* /usr/local/lib/
 COPY --from=blah2_env /usr/local/lib/libfftw3f.so* /usr/local/lib/
 COPY --from=blah2_env /usr/local/lib/libfftw3_threads.so* /usr/local/lib/
@@ -166,7 +189,14 @@ COPY --from=blah2_env /usr/local/lib/libfftw3f_threads.so* /usr/local/lib/
 # Copy OpenBLAS libraries from vcpkg build stage
 COPY --from=blah2_env /opt/blah2/lib/vcpkg_installed/*/lib/libopenblas* /usr/local/lib/
 
-RUN ldconfig
+# SDRplay API library and service, so the service can run in this image too.
+# On the Pi, compose bind-mounts the host library onto libsdrplay_api.so.3; the
+# mount follows this symlink and covers libsdrplay_api.so.3.15, so the host copy wins.
+COPY --from=blah2_env /usr/local/lib/libsdrplay_api.so.3.15 /usr/local/lib/libsdrplay_api.so.3.15
+COPY --from=blah2_env /usr/local/bin/sdrplay_apiService /usr/local/bin/sdrplay_apiService
+
+RUN ln -sf libsdrplay_api.so.3.15 /usr/local/lib/libsdrplay_api.so.3 \
+    && ldconfig
 
 # Copy the compiled binary from build stage
 COPY --from=blah2 /blah2/bin/blah2 /opt/blah2/bin/blah2
@@ -175,5 +205,9 @@ COPY --from=blah2 /opt/blah2/bin/blah2_replay /opt/blah2/bin/blah2_replay
 # Copy SDRplay restart script (requires pid:host at runtime)
 COPY sdrplay-restart.sh /opt/blah2/sdrplay-restart.sh
 RUN chmod +x /opt/blah2/sdrplay-restart.sh
+
+# Copy the script that waits for an RSPduo on USB before the service or blah2 starts
+COPY wait-for-rspduo.sh /opt/blah2/wait-for-rspduo.sh
+RUN chmod +x /opt/blah2/wait-for-rspduo.sh
 
 WORKDIR /opt/blah2/bin

@@ -25,12 +25,13 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
+    name: build ${{ matrix.component.name }} (${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}  # Native runners - no QEMU emulation!
     permissions: { contents: read, packages: write }
     strategy:
       fail-fast: false
       matrix:
-        include:
+        component:
           - name: blah2-api
             context: .
             dockerfile: api/Dockerfile
@@ -43,6 +44,15 @@ jobs:
             context: ./host
             dockerfile: ./host/Dockerfile
             image: ghcr.io/offworldlabs/blah2-host
+        platform:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+            cache: cache-amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+            cache: cache
 
     steps:
       - uses: actions/checkout@v4
@@ -55,82 +65,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build ${{ matrix.name }}
+      - name: Build ${{ matrix.component.name }}
         uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
+          context: ${{ matrix.component.context }}
+          file: ${{ matrix.component.dockerfile }}
+          platforms: ${{ matrix.platform.platform }}
           build-args: |
             VERSION=${{ inputs.tag }}
           push: false
           load: true
-          tags: ${{ matrix.name }}:${{ inputs.tag }}
-          cache-from: type=registry,ref=${{ matrix.image }}:cache
-          cache-to: type=registry,ref=${{ matrix.image }}:cache,mode=max
+          tags: ${{ matrix.component.name }}:${{ inputs.tag }}
+          cache-from: type=registry,ref=${{ matrix.component.image }}:${{ matrix.platform.cache }}
+          cache-to: type=registry,ref=${{ matrix.component.image }}:${{ matrix.platform.cache }},mode=max
           labels: |
             org.opencontainers.image.source=${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Export image to tarball
-        run: docker save ${{ matrix.name }}:${{ inputs.tag }} -o /tmp/${{ matrix.name }}.tar
-
-      - name: Upload image artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}-image
-          path: /tmp/${{ matrix.name }}.tar
-          retention-days: 1
-
-  test:
-    needs: build
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download blah2-api image
-        uses: actions/download-artifact@v4
-        with:
-          name: blah2-api-image
-          path: /tmp
-
-      - name: Download blah2-web image
-        uses: actions/download-artifact@v4
-        with:
-          name: blah2-web-image
-          path: /tmp
-
-      - name: Download blah2-host image
-        uses: actions/download-artifact@v4
-        with:
-          name: blah2-host-image
-          path: /tmp
-
-      - name: Load all images
+      - name: Check image size
         run: |
-          docker load -i /tmp/blah2-api.tar
-          docker load -i /tmp/blah2-web.tar
-          docker load -i /tmp/blah2-host.tar
-
-          echo "Loaded images:"
-          docker images | grep ${{ inputs.tag }}
-
-      - name: Check image sizes
-        run: |
-          TOTAL_SIZE=0
-          for img in blah2-api blah2-web blah2-host; do
-            SIZE=$(docker image inspect ${img}:${{ inputs.tag }} --format='{{.Size}}' | awk '{printf "%.0f", $1/1024/1024}')
-            echo "${img}: ${SIZE}MB"
-            TOTAL_SIZE=$((TOTAL_SIZE + SIZE))
-          done
-          echo "Total frontend images: ${TOTAL_SIZE}MB"
+          SIZE=$(docker image inspect ${{ matrix.component.name }}:${{ inputs.tag }} --format='{{.Size}}' | awk '{printf "%.0f", $1/1024/1024}')
+          echo "${{ matrix.component.name }}: ${SIZE}MB"
 
       - name: Test blah2-api startup
+        if: ${{ matrix.component.name == 'blah2-api' }}
         run: |
           echo "Testing blah2-api..."
           if [ -f "config/config.yml" ]; then
             docker run --rm -d --name test-blah2-api  \
-              -v $(pwd)/config:/usr/src/app/config \
+              -v "$(pwd)/config:/usr/src/app/config" \
               blah2-api:${{ inputs.tag }} node server.js /usr/src/app/config/config.yml
             sleep 5
             if docker ps | grep -q test-blah2-api; then
@@ -147,6 +110,7 @@ jobs:
           fi
 
       - name: Test blah2-web startup
+        if: ${{ matrix.component.name == 'blah2-web' }}
         run: |
           echo "Testing blah2-web..."
           docker run --rm -d --name test-blah2-web  blah2-web:${{ inputs.tag }}
@@ -162,6 +126,7 @@ jobs:
           docker rm -f test-blah2-web || true
 
       - name: Test blah2-host startup
+        if: ${{ matrix.component.name == 'blah2-host' }}
         run: |
           echo "Testing blah2-host..."
           docker run --rm -d --name test-blah2-host  blah2-host:${{ inputs.tag }}
@@ -176,10 +141,44 @@ jobs:
           fi
           docker rm -f test-blah2-host || true
 
-  publish:
-    needs: test
+      - name: Push ${{ matrix.component.name }} by digest
+        id: push
+        if: ${{ inputs.publish == 'true' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.component.context }}
+          file: ${{ matrix.component.dockerfile }}
+          platforms: ${{ matrix.platform.platform }}
+          build-args: |
+            VERSION=${{ inputs.tag }}
+          provenance: false
+          cache-from: type=registry,ref=${{ matrix.component.image }}:${{ matrix.platform.cache }}
+          labels: |
+            org.opencontainers.image.source=${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ matrix.component.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        if: ${{ inputs.publish == 'true' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: ${{ inputs.publish == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.component.name }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
     if: ${{ inputs.publish == 'true' }}
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
+    runs-on: ubuntu-24.04
     permissions: { contents: read, packages: write }
     strategy:
       matrix:
@@ -192,20 +191,29 @@ jobs:
             image: ghcr.io/offworldlabs/blah2-host
 
     steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.name }}-*
+          merge-multiple: true
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.name }}-image
-          path: /tmp
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Load and push ${{ matrix.name }}
+      - name: Create manifest list and push ${{ matrix.name }}
+        working-directory: ${{ runner.temp }}/digests
         run: |
-          docker load -i /tmp/${{ matrix.name }}.tar
-          docker tag ${{ matrix.name }}:${{ inputs.tag }} ${{ matrix.image }}:${{ inputs.tag }}
-          docker push ${{ matrix.image }}:${{ inputs.tag }}
+          sources=()
+          for digest in *; do
+            sources+=("${{ matrix.image }}@sha256:${digest}")
+          done
+          docker buildx imagetools create -t ${{ matrix.image }}:${{ inputs.tag }} "${sources[@]}"
+
+      - name: Inspect ${{ matrix.name }}
+        run: docker buildx imagetools inspect ${{ matrix.image }}:${{ inputs.tag }}

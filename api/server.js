@@ -78,7 +78,13 @@ connectToTracker();
 const PORT = config.network.ports.api;
 // Use '::' for IPv6 dual-stack to support mDNS .local access from IPv6 clients
 // (config.network.ip is used by blah2 core for internal TCP connections, not API listen)
-const HOST = '::';
+// BLAH2_API_HOST replaces it with a comma-separated list of addresses.
+const HOSTS = (process.env.BLAH2_API_HOST || '').split(',')
+  .map((h) => h.trim()).filter((h) => h !== '');
+if (HOSTS.length === 0) HOSTS.push('::');
+// BLAH2_INGEST_HOST puts the TCP ingest listeners on one address; unset, they
+// listen on all of them.
+const INGEST_HOST = (process.env.BLAH2_INGEST_HOST || '').trim();
 var map = '';
 var detection = '';
 var timestamp = '';
@@ -318,9 +324,27 @@ app.get('/capture/overload-status', (req, res) => {
 app.get('/capture/rf-status', (req, res) => {
   res.json(rfStatus || {});
 });
-app.listen(PORT, HOST, () => {
-  console.log(`Running on http://${HOST}:${PORT}`);
-});
+// One listener per address. An address this host does not have is skipped, so
+// one setting can name an address only some hosts have. Any other listen error
+// stays fatal, and so does binding none.
+let skippedHosts = 0;
+for (const host of HOSTS) {
+  app.listen(PORT, host, () => {
+    console.log(`Running on http://${host}:${PORT}`);
+  }).on('error', (err) => {
+    if (err.code !== 'EADDRNOTAVAIL') throw err;
+    console.error(`API address ${host} port ${PORT} skipped: ${err.code}`);
+    if (++skippedHosts === HOSTS.length) {
+      console.error(`API could not listen on any of ${HOSTS.join(',')} port ${PORT}, exiting`);
+      process.exit(1);
+    }
+  });
+}
+
+function listenIngest(server, port) {
+  if (INGEST_HOST) server.listen(port, INGEST_HOST);
+  else server.listen(port);
+}
 
 // tcp listener map
 const server_map = net.createServer((socket)=>{
@@ -342,7 +366,7 @@ const server_map = net.createServer((socket)=>{
         console.log("Connection closed.");
     })
 });
-server_map.listen(config.network.ports.map);
+listenIngest(server_map, config.network.ports.map);
 
 // tcp listener detection
 let processingDetection = false;
@@ -381,7 +405,7 @@ const server_detection = net.createServer((socket)=>{
       console.log("Connection closed.");
   })
 });
-server_detection.listen(config.network.ports.detection);
+listenIngest(server_detection, config.network.ports.detection);
 
 // tcp listener timestamp
 const server_timestamp = net.createServer((socket)=>{
@@ -394,7 +418,7 @@ const server_timestamp = net.createServer((socket)=>{
       console.log("Connection closed.");
   })
 });
-server_timestamp.listen(config.network.ports.timestamp);
+listenIngest(server_timestamp, config.network.ports.timestamp);
 
 // tcp listener timing
 const server_timing = net.createServer((socket)=>{
@@ -411,7 +435,7 @@ const server_timing = net.createServer((socket)=>{
       console.log("Connection closed.");
   })
 });
-server_timing.listen(config.network.ports.timing);
+listenIngest(server_timing, config.network.ports.timing);
 
 // tcp listener iqdata metadata
 const server_iqdata = net.createServer((socket)=>{
@@ -428,7 +452,7 @@ const server_iqdata = net.createServer((socket)=>{
       console.log("Connection closed.");
   })
 });
-server_iqdata.listen(config.network.ports.iqdata);
+listenIngest(server_iqdata, config.network.ports.iqdata);
 
 let aircraftCache = [];
 let lastFetchTime = 0;

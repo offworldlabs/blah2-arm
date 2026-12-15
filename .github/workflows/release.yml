@@ -52,6 +52,8 @@ jobs:
             - `ghcr.io/offworldlabs/blah2-web:${{ github.ref_name }}`
             - `ghcr.io/offworldlabs/blah2-host:${{ github.ref_name }}`
 
+            Each image is multi-arch (linux/amd64, linux/arm64).
+
             Pull images with:
             ```bash
             docker pull ghcr.io/offworldlabs/blah2:${{ github.ref_name }}
