@@ -35,6 +35,15 @@ API installed while it runs is picked up at the next client connection.
 SDRplay builds its 3.15.1 library for macOS 13 and later on Apple silicon
 (10.15 on Intel).
 
+Signed with the hardened runtime, as notarization requires, the bridge needs
+the `com.apple.security.cs.disable-library-validation` entitlement. SDRplay
+signs its library with its own Team ID, and without the entitlement macOS
+refuses to load it ("mapping process and mapped file (non-platform) have
+different Team IDs"), so the bridge reports `api-error`. `build.sh` does not
+sign: the binary keeps the linker's ad-hoc signature, without the hardened
+runtime, and loads the library as it is. RETINA Node's release build
+(retina-desktop) signs the bridge it bundles with this entitlement.
+
 ## Run
 
 ```sh
