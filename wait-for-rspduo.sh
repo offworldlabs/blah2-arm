@@ -3,9 +3,18 @@
 # returns 0. The desktop compose runs it before sdrplay_apiService and blah2, so
 # a node with no RSPduo plugged in waits quietly instead of crash-looping.
 #
+# With BLAH2_CAPTURE_TYPE=Network (macOS, where IQ arrives over the network
+# from the bridge) there is no USB RSPduo to wait for: it says so and returns 0
+# at once.
+#
 # USB_SYSFS_ROOT only exists so the script can be tried against a fake tree.
 # A stop signal ends the wait with 143 (TERM) or 130 (INT), never 0, so a
 # `wait-for-rspduo.sh && exec ...` chain does not start anything on shutdown.
+
+if [ "${BLAH2_CAPTURE_TYPE:-}" = Network ]; then
+    echo "BLAH2_CAPTURE_TYPE=Network: not waiting for a USB RSPduo"
+    exit 0
+fi
 
 root=${USB_SYSFS_ROOT:-/sys/bus/usb/devices}
 pid=

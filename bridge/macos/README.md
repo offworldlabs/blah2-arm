@@ -1,0 +1,85 @@
+# retina-sdr-bridge (macOS)
+
+Docker Desktop on a Mac cannot pass USB devices to containers, so blah2 in
+Docker cannot reach an RSPduo directly. `retina-sdr-bridge` runs natively on
+the Mac, drives the RSPduo through SDRplay's macOS API using blah2's own
+`RspDuo` code, and serves the IQ over the IQ stream protocol
+([docs/iq-stream.md](../../docs/iq-stream.md)). blah2 reads it with its
+`Network` capture source (`BLAH2_CAPTURE_TYPE=Network`).
+
+## Build
+
+Needs the Xcode command line tools (`xcode-select --install`) and CMake 3.20
+or later.
+
+```sh
+./build.sh              # universal arm64 + x86_64 binary in build/retina-sdr-bridge
+./build.sh --test       # same, then run the stream test
+./build.sh ~/bridge-build  # another build directory
+```
+
+The binary runs on macOS 11 and later. SDRplay's API is not needed to build:
+the bridge loads it at run time, and the API headers come from
+`lib/sdrplay-3.15.2/inc`. rapidjson is fetched at configure time; to build
+offline, point it at a checkout:
+`./build.sh -- -DFETCHCONTENT_SOURCE_DIR_RAPIDJSON=<rapidjson checkout>`.
+
+## SDRplay API
+
+Install SDRplay's API for macOS from <https://www.sdrplay.com/api/> (you
+accept SDRplay's licence there). The bridge is built against API 3.15. It
+looks for `/usr/local/lib/libsdrplay_api.so.3` and
+`/Library/LaunchDaemons/com.sdrplay.service.plist`, both put there by
+SDRplay's installer. Without them it still runs and reports `api-missing`; an
+API installed while it runs is picked up at the next client connection.
+SDRplay builds its 3.15.1 library for macOS 13 and later on Apple silicon
+(10.15 on Intel).
+
+## Run
+
+```sh
+retina-sdr-bridge [--listen <host:port>]   # default 127.0.0.1:30120
+```
+
+One client at a time. Keep it on loopback: blah2 runs with host networking and
+connects to `127.0.0.1`.
+
+- stdout: one JSON status line per change and every 5 s while streaming. The
+  fields are listed under "Status lines" in docs/iq-stream.md. States:
+  `waiting`, `streaming`, `api-missing`, `api-error`, `no-device`,
+  `device-error`, `stopped`.
+- stderr: logs.
+- SIGTERM or SIGINT stops the device, prints state `stopped` and exits 0.
+  Exit 1: cannot listen. Exit 2: bad arguments.
+- A missing API, no RSPduo, bad settings or a device error never end the
+  process: the state is reported, and the next HELLO tries again.
+
+## How it works
+
+- `SdrplayApi.cpp` defines the `sdrplay_api_*` functions that RspDuo calls
+  and forwards them to SDRplay's library, opened with `dlopen`. The binary
+  does not link the library, so it starts without it, and nothing of
+  SDRplay's is bundled.
+- `RspDuoDevice.cpp` builds blah2's `RspDuo` (src/capture/rspduo) with the
+  settings in each HELLO. `RspDuo::fatal_handler` turns RspDuo's exits into
+  an error reported to the client, and `RspDuo::halt()` ends `process()`, so
+  a reconnecting blah2 can open the device again.
+
+## Third-party code
+
+- rapidjson (MIT, Tencent), headers only, fetched at configure time at commit
+  `24b5e7a8b27f42fa16b96fc70aade9106cf7102f`, the one blah2's vcpkg uses.
+  `IqData.cpp` needs it.
+- SDRplay API headers, already in this repo under `lib/`. No SDRplay binary is
+  in the repo or in the build output.
+
+## Not proved without hardware
+
+- Dual-tuner streaming from an RSPduo on macOS.
+- The version check against SDRplay's 3.15.1 library.
+- USB transfer mode (isochronous, as on the Pi).
+- A/B sample alignment.
+- Real retune and overload reporting.
+- A sustained 2 MS/s per channel.
+- Stop and reconnect timing with a real device (set-up takes about 1 s).
+- Recovery after an SDRplay error part way through set-up.

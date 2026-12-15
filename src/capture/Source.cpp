@@ -38,6 +38,7 @@ std::string Source::open_file()
     typeLower.begin(), ::tolower);
   std::string file = path + timestamp + "." + typeLower + ".iq";
 
+  std::lock_guard<std::mutex> lock(saveIqMutex);
   saveIqFile.open(file, std::ios::binary);
 
   if (!saveIqFile.is_open())
@@ -52,6 +53,7 @@ std::string Source::open_file()
 
 void Source::close_file()
 {
+  std::lock_guard<std::mutex> lock(saveIqMutex);
   if (!saveIqFile.is_open())
   {
     saveIqFile.close();
@@ -68,6 +70,9 @@ void Source::kill()
   {
     stop();
   } else if (type == "HackRF")
+  {
+    stop();
+  } else if (type == "Network")
   {
     stop();
   }

@@ -47,6 +47,20 @@ The images are built for linux/amd64 and linux/arm64, so the stack also runs on 
 - The desktop compose in retina-node runs the service as an `sdrplay-api` container with `wait-for-rspduo.sh && exec sdrplay_apiService`.
 - `BLAH2_API_HOST` is a comma-separated list of addresses the HTTP API listens on (default `::`). An address the host does not have is logged and skipped; any other listen error, or no address binding at all, stops the process. `BLAH2_INGEST_HOST` is the address the ingest servers listen on (default unset, all interfaces). The desktop compose sets `BLAH2_API_HOST=127.0.0.1` and `BLAH2_INGEST_HOST=127.0.0.1`, so the stack is reachable only from the computer itself. The Docker bridge address 172.17.0.1 is not used: on native Linux it is an address of the host that the network can route to, so the blah2_host `/api` proxy is not served on desktop.
 
+## Network capture source
+
+With `capture.device.type: "Network"`, blah2 takes its IQ over TCP from an IQ stream server instead of a USB radio. It sends the server the tuner settings from `capture.device` (the keys RspDuo reads, plus `fs` and `fc`), and reconnects by itself whenever the stream drops. The protocol is in [docs/iq-stream.md](docs/iq-stream.md).
+
+| Setting | Environment (wins when set and non-empty) | Config | Default |
+| --- | --- | --- | --- |
+| Capture type | `BLAH2_CAPTURE_TYPE` | `capture.device.type` | `RspDuo` in config.yml |
+| Server host | `BLAH2_CAPTURE_HOST` | `capture.device.host` | `127.0.0.1` |
+| Server port | `BLAH2_CAPTURE_PORT` | `capture.device.port` | `30120` |
+
+A Pi sets none of these and keeps capturing from the RSPduo. `wait-for-rspduo.sh` returns at once when `BLAH2_CAPTURE_TYPE=Network`.
+
+On macOS, where a container cannot reach USB, blah2 runs in Docker Desktop with host networking and connects to the Mac's `127.0.0.1:30120`: either the RSPduo bridge in [bridge/macos](bridge/macos) or the synthetic stand-in in [tools/iq-standin](tools/iq-standin).
+
 ## Usage
 
 Building the code using the following instructions; 
