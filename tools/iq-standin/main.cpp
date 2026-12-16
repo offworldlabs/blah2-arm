@@ -15,6 +15,12 @@
 #include <limits>
 #include <string>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <cstdio>
+#endif
+
 namespace
 {
 
@@ -45,6 +51,7 @@ void print_usage(std::ostream &out)
     << SyntheticScene::kMaxLevelDb << " (default " << defaults.directDb << ")\n"
     "  --seed N             Noise seed; a seed always gives the same samples\n"
     "                       (default " << defaults.seed << ")\n"
+    "  --stop-on-stdin-eof  Stop when stdin is closed (for parents without a console)\n"
     "  --help               Show this help\n"
     "\n"
     "Exit status: 0 after SIGTERM or SIGINT, 1 if it cannot listen, 2 for bad\n"
@@ -106,8 +113,12 @@ bool parse_listen(const std::string &text, std::string &host, uint16_t &port)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   SceneSettings settings;
   std::string listen = kDefaultListen;
+  bool stopOnStdinEof = false;
 
   for (int i = 1; i < argc; i++)
   {
@@ -116,6 +127,11 @@ int main(int argc, char **argv)
     {
       print_usage(std::cout);
       return 0;
+    }
+    if (arg == "--stop-on-stdin-eof")
+    {
+      stopOnStdinEof = true;
+      continue;
     }
     // --name value, or --name=value.
     std::string name = arg;
@@ -186,6 +202,8 @@ int main(int argc, char **argv)
     << "; target at delay " << settings.delaySamples << " samples, Doppler "
     << settings.dopplerHz << " Hz, " << settings.targetDb << " dB; direct path "
     << settings.directDb << " dB; seed " << settings.seed << std::endl;
+  if (stopOnStdinEof)
+    iqstream::stop_on_stdin_eof(server);
   server.run();
   return 0;
 }

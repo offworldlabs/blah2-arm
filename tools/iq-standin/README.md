@@ -38,6 +38,15 @@ cmake -S tools/iq-standin -B tools/iq-standin/build \
   -DFETCHCONTENT_SOURCE_DIR_RAPIDJSON=/path/to/rapidjson
 ```
 
+For Windows 10/11 x64, cross-build with llvm-mingw (statically linked, so the
+exe needs no runtime DLLs) from the repo root:
+
+```sh
+cmake -S tools/iq-standin -B tools/iq-standin/build-win -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/llvm-mingw-x86_64.cmake" -DCMAKE_BUILD_TYPE=Release
+cmake --build tools/iq-standin/build-win
+```
+
 ## Usage
 
 ```sh
@@ -52,6 +61,7 @@ tools/iq-standin/build/retina-iq-standin --listen 127.0.0.1:30120
 | `--target-db DB` | -70 | Target level, dB relative to the reference, -200 to 0 |
 | `--direct-db DB` | -10 | Direct path level, dB relative to the reference, -200 to 0 |
 | `--seed N` | 1 | Noise seed |
+| `--stop-on-stdin-eof` | off | Stop like SIGTERM when stdin reaches end of file; needs a stdin the parent keeps open |
 | `--help` | | Print the usage |
 
 The client's HELLO sets fs (up to 20 MHz) and fc. A TUNE is always applied:

@@ -7,13 +7,15 @@
 /// pushes every DATA frame into the buffers the way RspDuo does. Any failure
 /// (refused connection, server ERROR, a frame at the wrong fs or fc, a broken
 /// stream) drops the connection and retries after 1 s, rising to 5 s; it never
-/// exits. Std and POSIX only, so it also builds outside blah2.
+/// exits. Std and sockets only (POSIX or Winsock, see Socket.h), so it also
+/// builds outside blah2.
 
 #ifndef NETWORK_H
 #define NETWORK_H
 
 #include "capture/Source.h"
 #include "capture/network/IqStream.h"
+#include "capture/network/Socket.h"
 
 #include <atomic>
 #include <chrono>
@@ -38,8 +40,9 @@ private:
   /// @brief Enable verbose logging output.
   bool verbose;
 
-  /// @brief Wakes process() out of poll(): written by stop() and retune().
-  int wakePipe[2] = {-1, -1};
+  /// @brief Wakes process() out of poll(): written by stop() and retune(). A
+  /// pipe; a socket pair on Windows.
+  iqstream::net::Handle wakePipe[2] = {iqstream::net::kInvalid, iqstream::net::kInvalid};
 
   /// @brief Set by stop(); read without a lock, so stop() is signal-safe.
   std::atomic<bool> stopRequested{false};
@@ -106,12 +109,12 @@ private:
 
   /// @brief Connect to host:port, giving up early on stop().
   /// @param error Set to the reason on failure.
-  /// @return The connected non-blocking socket, or -1.
-  int connect_socket(std::string &error);
+  /// @return The connected non-blocking socket, or kInvalid.
+  iqstream::net::Handle connect_socket(std::string &error);
 
   /// @brief Run one connection from HELLO until it fails or stop().
   /// @return True if it streamed (accepted at least one DATA frame).
-  bool run_connection(int fd, IqData *buffer1, IqData *buffer2);
+  bool run_connection(iqstream::net::Handle fd, IqData *buffer1, IqData *buffer2);
 
   /// @brief Validate and push one DATA frame.
   /// @param error Set to the reason when the frame ends the connection.
@@ -120,7 +123,7 @@ private:
 
   /// @brief Send what is queued, without blocking.
   /// @return False on a socket error.
-  bool flush(int fd, std::string &error);
+  bool flush(iqstream::net::Handle fd, std::string &error);
 
   /// @brief Log a failure: the first of an outage at once, then at most
   /// once a minute.

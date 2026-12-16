@@ -184,7 +184,16 @@ streaming. Logs go to stderr.
 | `gaps` | Losses since the process started: send-queue drops (the client sees a `seq` jump) and capture-buffer overruns (logged; `seq` cannot show them) |
 
 SIGTERM or SIGINT stops the device, closes the client, prints state `stopped`,
-and the process exits 0 within 2 s.
+and the process exits 0 within 2 s. On Windows the console control events do
+the same: Ctrl+C, Ctrl+Break, console close, logoff and shutdown (for the last
+three the process waits up to 4 s for the device to be released, as Windows
+then ends it).
+
+`--stop-on-stdin-eof` (every OS, off by default) stops the same way when stdin
+reaches end of file or fails to read. It is for a parent without a console:
+it keeps the child's stdin pipe open and closes it to stop the child, which
+also stops when the parent dies. stdin must be a pipe the parent holds open:
+with `/dev/null` (`NUL`) or no stdin at all, the process stops at once.
 
 ## Versioning
 

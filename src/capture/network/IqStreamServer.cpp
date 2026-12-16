@@ -2,10 +2,22 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <csignal>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -13,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace iqstream
 {
@@ -40,30 +53,12 @@ constexpr size_t kReadChunk = 64 * 1024;
 constexpr uint32_t kMinBufferSamples = kMaxSamplesPerFrame;
 constexpr uint32_t kMaxBufferSamples = 1u << 23;
 
-// A peer that has gone away must never raise SIGPIPE: MSG_NOSIGNAL per send
-// where it exists (Linux, recent macOS), SO_NOSIGPIPE per socket on macOS.
-#ifdef MSG_NOSIGNAL
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
-
 static_assert(std::atomic<bool>::is_always_lock_free,
   "request_stop() runs in a signal handler");
 
 void log_line(const std::string &line)
 {
   std::cerr << "iq-stream: " << line << std::endl;
-}
-
-void set_flags(int fd)
-{
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-  fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
 }
 
 /// @brief Same rule as the IQ cache: exact for int16 values, otherwise
@@ -77,27 +72,27 @@ inline int16_t to_int16(double v)
 
 /// @brief Send all of data on a non-blocking socket, waiting at most
 /// timeoutMs in total. For the last bytes before a close.
-bool send_bounded(int fd, const uint8_t *data, size_t length, int timeoutMs)
+bool send_bounded(net::Handle fd, const uint8_t *data, size_t length, int timeoutMs)
 {
   const Clock::time_point deadline = Clock::now() + milliseconds(timeoutMs);
   while (length > 0)
   {
-    const ssize_t n = ::send(fd, data, length, kSendFlags);
+    const ptrdiff_t n = net::send_some(fd, data, length);
     if (n > 0)
     {
       data += n;
       length -= static_cast<size_t>(n);
       continue;
     }
-    if (n < 0 && errno == EINTR)
+    if (n < 0 && net::interrupted(net::last_error()))
       continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    if (n < 0 && net::would_block(net::last_error()))
     {
       const auto left = std::chrono::duration_cast<milliseconds>(deadline - Clock::now());
       if (left.count() <= 0)
         return false;
       pollfd p{fd, POLLOUT, 0};
-      ::poll(&p, 1, static_cast<int>(left.count()));
+      net::poll(&p, 1, static_cast<int>(left.count()));
       continue;
     }
     return false;
@@ -138,6 +133,52 @@ std::atomic<IqStreamServer *> g_stopTarget{nullptr};
 static_assert(std::atomic<IqStreamServer *>::is_always_lock_free,
   "read in a signal handler");
 
+/// @brief Set when run() returns: the device is released and "stopped" printed.
+std::atomic<bool> g_runReturned{false};
+
+/// @brief Held by the threads that stop the server (the stdin reader, the
+/// Windows console handler) while they use g_stopTarget, and by the
+/// destructor while it clears it. Never destroyed, as those threads may
+/// outlive main().
+std::mutex &stop_target_mutex()
+{
+  static std::mutex *mutex = new std::mutex;
+  return *mutex;
+}
+
+/// @brief request_stop() from a thread, never on a destroyed server.
+void stop_from_thread()
+{
+  std::lock_guard<std::mutex> lock(stop_target_mutex());
+  IqStreamServer *server = g_stopTarget.load();
+  if (server != nullptr)
+    server->request_stop();
+}
+
+#ifdef _WIN32
+/// @brief Console control events, each on a thread of its own. Windows ends
+/// the process once the handler returns from a close, logoff or shutdown
+/// event, so for those it first waits up to 4 s for run() to return.
+BOOL WINAPI on_console_event(DWORD event)
+{
+  switch (event)
+  {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+      stop_from_thread();
+      return TRUE;
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+      stop_from_thread();
+      for (int waited = 0; waited < 4000 && !g_runReturned.load(); waited += 10)
+        ::Sleep(10);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+#else
 void on_stop_signal(int)
 {
   const int saved = errno;
@@ -146,6 +187,7 @@ void on_stop_signal(int)
     server->request_stop();
   errno = saved;
 }
+#endif
 
 } // namespace
 
@@ -154,40 +196,34 @@ IqStreamServer::IqStreamServer(IqDevice &_device, std::string listenHost,
   : device(_device), host(std::move(listenHost)), requestedPort(listenPort),
     statusOut(_statusOut), readBuffer(kReadChunk)
 {
-  if (::pipe(wakePipe) == 0)
-  {
-    for (const int fd : wakePipe)
-    {
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-      fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
-    }
-  }
-  else
-    wakePipe[0] = wakePipe[1] = -1;
+  net::open_wake(wakePipe);
 }
 
 IqStreamServer::~IqStreamServer()
 {
-  IqStreamServer *self = this;
-  g_stopTarget.compare_exchange_strong(self, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(stop_target_mutex());
+    IqStreamServer *self = this;
+    g_stopTarget.compare_exchange_strong(self, nullptr);
+  }
   end_session("server destroyed");
   for (const Lingering &l : lingering)
-    ::close(l.fd);
-  if (listenFd >= 0)
-    ::close(listenFd);
-  for (const int fd : wakePipe)
-    if (fd >= 0)
-      ::close(fd);
+    net::close_socket(l.fd);
+  if (listenFd != net::kInvalid)
+    net::close_socket(listenFd);
+  for (const net::Handle fd : wakePipe)
+    if (fd != net::kInvalid)
+      net::close_socket(fd);
 }
 
 bool IqStreamServer::listen(std::string &error)
 {
-  if (wakePipe[0] < 0)
+  if (wakePipe[0] == net::kInvalid)
   {
     error = "cannot create the wake pipe";
     return false;
   }
-  if (listenFd >= 0)
+  if (listenFd != net::kInvalid)
   {
     error = "already listening";
     return false;
@@ -206,27 +242,26 @@ bool IqStreamServer::listen(std::string &error)
   const int rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
   if (rc != 0)
   {
-    error = "cannot resolve " + host + ": " + ::gai_strerror(rc);
+    error = "cannot resolve " + host + ": " + net::resolve_error_text(rc);
     return false;
   }
   std::string lastError = "no address";
-  for (addrinfo *ai = result; ai != nullptr && listenFd < 0; ai = ai->ai_next)
+  for (addrinfo *ai = result; ai != nullptr && listenFd == net::kInvalid; ai = ai->ai_next)
   {
-    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0)
+    const net::Handle fd = net::open_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd == net::kInvalid)
     {
-      lastError = std::strerror(errno);
+      lastError = net::error_text(net::last_error());
       continue;
     }
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    net::set_listen_options(fd);
     if (::bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || ::listen(fd, 8) != 0)
     {
-      lastError = std::strerror(errno);
-      ::close(fd);
+      lastError = net::error_text(net::last_error());
+      net::close_socket(fd);
       continue;
     }
-    set_flags(fd);
+    net::set_socket_flags(fd);
     sockaddr_storage bound{};
     socklen_t boundLength = sizeof(bound);
     ::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &boundLength);
@@ -237,7 +272,7 @@ bool IqStreamServer::listen(std::string &error)
     listenFd = fd;
   }
   ::freeaddrinfo(result);
-  if (listenFd < 0)
+  if (listenFd == net::kInvalid)
   {
     error = "cannot listen on " + host + ":" + service + ": " + lastError;
     return false;
@@ -253,17 +288,17 @@ void IqStreamServer::request_stop()
 
 void IqStreamServer::wake()
 {
-  if (wakePipe[1] >= 0)
-  {
-    const char byte = 1;
-    const ssize_t written = ::write(wakePipe[1], &byte, 1);
-    (void)written;
-  }
+  if (wakePipe[1] != net::kInvalid)
+    net::wake(wakePipe[1]);
 }
 
 void IqStreamServer::run()
 {
-  if (listenFd < 0)
+  struct Returned
+  {
+    ~Returned() { g_runReturned.store(true); }
+  } returned;
+  if (listenFd == net::kInvalid)
   {
     log_line("run() needs a successful listen() first");
     return;
@@ -296,16 +331,16 @@ void IqStreamServer::run()
     fds.push_back({clientFd, POLLIN, 0});
     for (const Lingering &l : lingering)
       fds.push_back({l.fd, POLLIN, 0});
-    if (clientFd >= 0 && streaming)
+    if (clientFd != net::kInvalid && streaming)
     {
       std::lock_guard<std::mutex> lock(queueMutex);
       if (inflightSent < inflight.size() || !queue.empty())
         fds[2].events |= POLLOUT;
     }
-    const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), kPollTimeoutMs);
-    if (ready < 0 && errno != EINTR)
+    const int ready = net::poll(fds.data(), fds.size(), kPollTimeoutMs);
+    if (ready < 0 && !net::interrupted(net::last_error()))
     {
-      log_line(std::string("poll failed: ") + std::strerror(errno));
+      log_line(std::string("poll failed: ") + net::error_text(net::last_error()));
       break;
     }
     if (stopRequested.load())
@@ -313,7 +348,7 @@ void IqStreamServer::run()
     if (ready > 0 && (fds[0].revents & POLLIN))
     {
       char sink[256];
-      while (::read(wakePipe[0], sink, sizeof(sink)) > 0)
+      while (net::wake_read(wakePipe[0], sink, sizeof(sink)) > 0)
       {
       }
     }
@@ -323,21 +358,21 @@ void IqStreamServer::run()
       service_lingering(fds.data() + 3, fds.size() - 3);
     if (streaming && deviceDone.load())
       end_session("the device stopped streaming");
-    if (ready > 0 && clientFd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR)))
+    if (ready > 0 && clientFd != net::kInvalid && (fds[2].revents & (POLLIN | POLLHUP | POLLERR)))
       read_client();
-    if (clientFd >= 0 && streaming)
+    if (clientFd != net::kInvalid && streaming)
       write_client();
     if (ready > 0 && (fds[1].revents & POLLIN))
       accept_clients();
 
     const Clock::time_point now = Clock::now();
-    if (clientFd >= 0 && !streaming && now - acceptedAt > kHelloTimeout)
+    if (clientFd != net::kInvalid && !streaming && now - acceptedAt > kHelloTimeout)
       end_session("no HELLO within 5 s");
     for (size_t i = 0; i < lingering.size();)
     {
       if (now >= lingering[i].deadline)
       {
-        ::close(lingering[i].fd);
+        net::close_socket(lingering[i].fd);
         lingering.erase(lingering.begin() + i);
       }
       else
@@ -355,30 +390,31 @@ void IqStreamServer::run()
 
   end_session("stop requested");
   for (const Lingering &l : lingering)
-    ::close(l.fd);
+    net::close_socket(l.fd);
   lingering.clear();
   state = "stopped";
   detail.clear();
   publish(false);
-  ::close(listenFd);
-  listenFd = -1;
+  net::close_socket(listenFd);
+  listenFd = net::kInvalid;
 }
 
 void IqStreamServer::accept_clients()
 {
   for (;;)
   {
-    const int fd = ::accept(listenFd, nullptr, nullptr);
-    if (fd < 0)
+    const net::Handle fd = ::accept(listenFd, nullptr, nullptr);
+    if (fd == net::kInvalid)
     {
-      if (errno == EINTR)
+      const int error = net::last_error();
+      if (net::interrupted(error))
         continue;
-      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED)
-        log_line(std::string("accept failed: ") + std::strerror(errno));
+      if (!net::would_block(error) && !net::accept_aborted(error))
+        log_line(std::string("accept failed: ") + net::error_text(error));
       return;
     }
-    set_flags(fd);
-    if (clientFd >= 0)
+    net::set_socket_flags(fd);
+    if (clientFd != net::kInvalid)
     {
       reject_busy(fd);
       continue;
@@ -390,7 +426,7 @@ void IqStreamServer::accept_clients()
   }
 }
 
-void IqStreamServer::reject_busy(int fd)
+void IqStreamServer::reject_busy(net::Handle fd)
 {
   log_line("second client refused: busy");
   std::vector<uint8_t> bytes;
@@ -399,15 +435,15 @@ void IqStreamServer::reject_busy(int fd)
   linger(fd);
 }
 
-void IqStreamServer::linger(int fd)
+void IqStreamServer::linger(net::Handle fd)
 {
   // Closing with the peer's unread bytes (its HELLO) in our receive buffer
   // would reset the connection and could discard the ERROR before the peer
   // reads it. So: no more sends, drain what arrives, close on EOF or timeout.
-  ::shutdown(fd, SHUT_WR);
+  net::shutdown_send(fd);
   if (lingering.size() >= kMaxLingering)
   {
-    ::close(lingering.front().fd);
+    net::close_socket(lingering.front().fd);
     lingering.erase(lingering.begin());
   }
   lingering.push_back({fd, Clock::now() + kLingerTimeout});
@@ -421,13 +457,13 @@ void IqStreamServer::service_lingering(const pollfd *fds, size_t count)
   {
     if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
       continue;
-    ssize_t n;
-    while ((n = ::recv(lingering[i].fd, readBuffer.data(), readBuffer.size(), 0)) > 0)
+    ptrdiff_t n;
+    while ((n = net::recv_some(lingering[i].fd, readBuffer.data(), readBuffer.size())) > 0)
     {
     }
-    if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+    if (n == 0 || (!net::would_block(net::last_error()) && !net::interrupted(net::last_error())))
     {
-      ::close(lingering[i].fd);
+      net::close_socket(lingering[i].fd);
       lingering.erase(lingering.begin() + i);
     }
   }
@@ -437,7 +473,7 @@ void IqStreamServer::read_client()
 {
   for (;;)
   {
-    const ssize_t n = ::recv(clientFd, readBuffer.data(), readBuffer.size(), 0);
+    const ptrdiff_t n = net::recv_some(clientFd, readBuffer.data(), readBuffer.size());
     if (n == 0)
     {
       end_session("client disconnected");
@@ -445,10 +481,11 @@ void IqStreamServer::read_client()
     }
     if (n < 0)
     {
-      if (errno == EINTR)
+      const int error = net::last_error();
+      if (net::interrupted(error))
         continue;
-      if (errno != EAGAIN && errno != EWOULDBLOCK)
-        end_session(std::string("receive failed: ") + std::strerror(errno));
+      if (!net::would_block(error))
+        end_session(std::string("receive failed: ") + net::error_text(error));
       return;
     }
     decoder.feed(readBuffer.data(), static_cast<size_t>(n));
@@ -463,7 +500,7 @@ void IqStreamServer::read_client()
         return;
       }
       handle(message);
-      if (clientFd < 0)
+      if (clientFd == net::kInvalid)
         return;
     }
   }
@@ -572,14 +609,15 @@ void IqStreamServer::write_client()
       queuedSamples -= inflightSamples;
       queue.pop_front();
     }
-    const ssize_t n = ::send(clientFd, inflight.data() + inflightSent,
-      inflight.size() - inflightSent, kSendFlags);
+    const ptrdiff_t n = net::send_some(clientFd, inflight.data() + inflightSent,
+      inflight.size() - inflightSent);
     if (n < 0)
     {
-      if (errno == EINTR)
+      const int error = net::last_error();
+      if (net::interrupted(error))
         continue;
-      if (errno != EAGAIN && errno != EWOULDBLOCK)
-        end_session(std::string("send failed: ") + std::strerror(errno));
+      if (!net::would_block(error))
+        end_session(std::string("send failed: ") + net::error_text(error));
       return;
     }
     inflightSent += static_cast<size_t>(n);
@@ -593,7 +631,7 @@ void IqStreamServer::write_client()
 
 void IqStreamServer::end_session(const std::string &why)
 {
-  if (clientFd < 0 && !streaming)
+  if (clientFd == net::kInvalid && !streaming)
     return;
   log_line("session ended: " + why);
   uint32_t code = 0;
@@ -617,7 +655,7 @@ void IqStreamServer::end_session(const std::string &why)
     buffer1.reset();
     buffer2.reset();
   }
-  if (clientFd >= 0)
+  if (clientFd != net::kInvalid)
   {
     if (code != 0)
     {
@@ -642,8 +680,8 @@ void IqStreamServer::close_client(bool afterError)
   if (afterError)
     linger(clientFd);
   else
-    ::close(clientFd);
-  clientFd = -1;
+    net::close_socket(clientFd);
+  clientFd = net::kInvalid;
   decoder.reset();
   inflight.clear();
   inflightSent = 0;
@@ -755,7 +793,7 @@ void IqStreamServer::enter_error_state(uint32_t code, const std::string &why)
 
 void IqStreamServer::publish(bool periodic)
 {
-  const bool client = clientFd >= 0;
+  const bool client = clientFd != net::kInvalid;
   const uint32_t fs = streaming ? device.fs() : 0;
   const uint32_t fc = streaming ? device.fc() : 0;
   if (!periodic && printedOnce && state == lastState && detail == lastDetail
@@ -778,6 +816,9 @@ void IqStreamServer::publish(bool periodic)
 void install_stop_signals(IqStreamServer &server)
 {
   g_stopTarget.store(&server);
+#ifdef _WIN32
+  ::SetConsoleCtrlHandler(on_console_event, TRUE);
+#else
   struct sigaction stop{};
   stop.sa_handler = on_stop_signal;
   sigemptyset(&stop.sa_mask);
@@ -788,6 +829,35 @@ void install_stop_signals(IqStreamServer &server)
   ignore.sa_handler = SIG_IGN;
   sigemptyset(&ignore.sa_mask);
   sigaction(SIGPIPE, &ignore, nullptr);
+#endif
+}
+
+void stop_on_stdin_eof(IqStreamServer &server)
+{
+  g_stopTarget.store(&server);
+  // No iostreams here: the thread may still be reading when main() returns.
+  std::thread([] {
+    char buffer[256];
+#ifdef _WIN32
+    const HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
+    DWORD n = 0;
+    if (in != nullptr && in != INVALID_HANDLE_VALUE)
+    {
+      while (::ReadFile(in, buffer, sizeof(buffer), &n, nullptr) && n > 0)
+      {
+      }
+    }
+#else
+    for (;;)
+    {
+      const ssize_t n = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+      if (n > 0 || (n < 0 && errno == EINTR))
+        continue;
+      break;
+    }
+#endif
+    stop_from_thread();
+  }).detach();
 }
 
 } // namespace iqstream

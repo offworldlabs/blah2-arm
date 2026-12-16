@@ -20,6 +20,7 @@
 
 #include "capture/network/IqDevice.h"
 #include "capture/network/IqStream.h"
+#include "capture/network/Socket.h"
 
 #include <atomic>
 #include <chrono>
@@ -55,7 +56,8 @@ public:
   IqStreamServer &operator=(const IqStreamServer &) = delete;
 
   /// @brief Resolve listenHost and bind the first address it gives, with
-  /// SO_REUSEADDR. Never binds an address that was not asked for.
+  /// SO_REUSEADDR (Windows: SO_EXCLUSIVEADDRUSE). Never binds an address
+  /// that was not asked for.
   /// @param error Set to the reason on failure.
   /// @return True if listening.
   bool listen(std::string &error);
@@ -81,7 +83,7 @@ private:
 
   struct Lingering
   {
-    int fd;
+    net::Handle fd;
     std::chrono::steady_clock::time_point deadline;
   };
 
@@ -94,14 +96,14 @@ private:
   };
 
   void accept_clients();
-  void reject_busy(int fd);
+  void reject_busy(net::Handle fd);
   void read_client();
   void handle(const Message &message);
   void open_device(const Hello &hello);
   void write_client();
   void end_session(const std::string &why);
   void close_client(bool afterError);
-  void linger(int fd);
+  void linger(net::Handle fd);
   void service_lingering(const pollfd *fds, size_t count);
   void pump();
   void drain();
@@ -114,12 +116,13 @@ private:
   uint16_t requestedPort;
   uint16_t boundPort = 0;
   std::ostream &statusOut;
-  int listenFd = -1;
-  int wakePipe[2] = {-1, -1};
+  net::Handle listenFd = net::kInvalid;
+  /// @brief Wakes run() out of poll(): a pipe, a socket pair on Windows.
+  net::Handle wakePipe[2] = {net::kInvalid, net::kInvalid};
   std::atomic<bool> stopRequested{false};
 
   // Session, on the run() thread.
-  int clientFd = -1;
+  net::Handle clientFd = net::kInvalid;
   bool streaming = false;
   std::chrono::steady_clock::time_point acceptedAt;
   Decoder decoder;
@@ -173,8 +176,17 @@ private:
 };
 
 /// @brief Route SIGTERM and SIGINT to server.request_stop(), and ignore
-/// SIGPIPE. For a program's main(); one server per process.
+/// SIGPIPE. On Windows the console control events instead: Ctrl+C,
+/// Ctrl+Break, console close, logoff and shutdown; for the last three the
+/// handler waits up to 4 s for run() to return, as Windows ends the process
+/// when it returns. For a program's main(); one server per process.
 void install_stop_signals(IqStreamServer &server);
+
+/// @brief Start a thread that reads and discards stdin, and calls
+/// server.request_stop() at end of file or on a read error. For a parent
+/// without a console, which stops the program by closing its stdin pipe.
+/// Call after a successful listen(), before run(); one server per process.
+void stop_on_stdin_eof(IqStreamServer &server);
 
 } // namespace iqstream
 

@@ -1,8 +1,9 @@
 /// @file main.cpp
 /// @brief retina-sdr-bridge: serves an SDRplay RSPduo to blah2 over the IQ
 /// stream protocol (docs/iq-stream.md). JSON status lines go to stdout, logs
-/// to stderr. Exit 0 after SIGTERM/SIGINT, 1 if it cannot listen, 2 on bad
-/// arguments.
+/// to stderr. Exit 0 after SIGTERM/SIGINT (Windows: a console control event)
+/// or, with --stop-on-stdin-eof, when stdin closes; 1 if it cannot listen, 2
+/// on bad arguments.
 
 #include "RspDuoDevice.h"
 
@@ -18,6 +19,17 @@
 #include <streambuf>
 #include <string>
 #include <unistd.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#endif
 
 /// @brief RspDuo logs gain changes here; nothing reads them in the bridge.
 TuningLog g_tuningLog;
@@ -56,7 +68,12 @@ private:
     setp(buffer, buffer + sizeof(buffer));
     while (left > 0)
     {
+#ifdef _WIN32
+      // left is at most sizeof(buffer).
+      const int n = ::_write(fd, p, static_cast<unsigned int>(left));
+#else
       const ssize_t n = ::write(fd, p, left);
+#endif
       if (n < 0 && errno == EINTR)
         continue;
       if (n <= 0)
@@ -73,9 +90,10 @@ private:
 
 void usage(std::ostream &out)
 {
-  out << "Usage: retina-sdr-bridge [--listen <host:port>]\n"
+  out << "Usage: retina-sdr-bridge [--listen <host:port>] [--stop-on-stdin-eof]\n"
          "Serves an SDRplay RSPduo to blah2 over the IQ stream protocol.\n"
          "  --listen <host:port>  address to listen on (default " << kDefaultListen << ")\n"
+         "  --stop-on-stdin-eof   stop when stdin closes (for a parent without a console)\n"
          "  --help                show this help\n"
          "JSON status lines go to stdout, logs to stderr.\n";
 }
@@ -117,11 +135,39 @@ void log_line(const std::string &line)
   std::cerr << "retina-sdr-bridge: " << line << std::endl;
 }
 
+#ifdef _WIN32
+/// @brief Windows' counterpart of the POSIX descriptor juggling in main():
+/// a descriptor of its own on the original stdout for the status lines, in
+/// binary mode (lines end in "\n" only) and not inherited; then descriptor 1
+/// and STD_OUTPUT_HANDLE go to stderr. SDRplay's library may bring its own C
+/// runtime, which takes its stdout from STD_OUTPUT_HANDLE when the library
+/// loads, so this has to run before the first client.
+/// @return The status descriptor, or -1 if stdout cannot be duplicated (the
+/// status lines then share stdout).
+int keep_stdout_for_status()
+{
+  const int statusFd = ::_dup(1);
+  if (statusFd < 0)
+  {
+    log_line(std::string("cannot keep other output off stdout: ") + std::strerror(errno));
+    ::_setmode(1, _O_BINARY);
+    return -1;
+  }
+  ::_setmode(statusFd, _O_BINARY);
+  ::SetHandleInformation(reinterpret_cast<HANDLE>(::_get_osfhandle(statusFd)),
+    HANDLE_FLAG_INHERIT, 0);
+  if (::_dup2(2, 1) != 0 || !::SetStdHandle(STD_OUTPUT_HANDLE, ::GetStdHandle(STD_ERROR_HANDLE)))
+    log_line("cannot keep other output off stdout: stderr cannot replace it");
+  return statusFd;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv)
 {
   std::string listen = kDefaultListen;
+  bool stopOnStdinEof = false;
   for (int i = 1; i < argc; i++)
   {
     const std::string arg = argv[i];
@@ -134,6 +180,8 @@ int main(int argc, char **argv)
       listen = argv[++i];
     else if (arg.rfind("--listen=", 0) == 0)
       listen = arg.substr(9);
+    else if (arg == "--stop-on-stdin-eof")
+      stopOnStdinEof = true;
     else
     {
       std::cerr << "retina-sdr-bridge: bad argument: " << arg << "\n";
@@ -153,9 +201,13 @@ int main(int argc, char **argv)
   // stdout carries only the status lines: they get their own descriptor, and
   // descriptor 1 goes to stderr for anything else that prints there (RspDuo's
   // error paths, SDRplay's library).
+#ifdef _WIN32
+  const int statusFd = keep_stdout_for_status();
+#else
   const int statusFd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
   if (statusFd < 0 || ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
     log_line(std::string("cannot keep other output off stdout: ") + std::strerror(errno));
+#endif
   FdStreamBuf statusBuf(statusFd >= 0 ? statusFd : STDOUT_FILENO);
   std::ostream statusOut(&statusBuf);
 
@@ -169,6 +221,8 @@ int main(int argc, char **argv)
     return 1;
   }
   log_line("listening on " + listen + (port == 0 ? " (port " + std::to_string(server.port()) + ")" : ""));
+  if (stopOnStdinEof)
+    iqstream::stop_on_stdin_eof(server);
   server.run();
   return 0;
 }

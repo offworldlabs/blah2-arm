@@ -1,5 +1,7 @@
 # retina-iq-standin: a synthetic IQ stream server, built on its own:
 #   cmake -S tools/iq-standin -B tools/iq-standin/build && cmake --build tools/iq-standin/build
+# For Windows x64, cross-built with llvm-mingw, from the repo root:
+#   cmake -S tools/iq-standin -B <dir> -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/llvm-mingw-x86_64.cmake" -DCMAKE_BUILD_TYPE=Release
 cmake_minimum_required(VERSION 3.25...4.4)
 
 project(retina-iq-standin LANGUAGES CXX)
@@ -30,8 +32,12 @@ add_executable(retina-iq-standin
   SyntheticScene.cpp
   ${BLAH2_SRC}/capture/network/IqStream.cpp
   ${BLAH2_SRC}/capture/network/IqStreamServer.cpp
+  ${BLAH2_SRC}/capture/network/Socket.cpp
   ${BLAH2_SRC}/data/IqData.cpp)
 target_include_directories(retina-iq-standin PRIVATE ${BLAH2_SRC})
 target_include_directories(retina-iq-standin SYSTEM PRIVATE ${rapidjson_SOURCE_DIR}/include)
 target_compile_options(retina-iq-standin PRIVATE -Wall -Werror -O3)
 target_link_libraries(retina-iq-standin PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(retina-iq-standin PRIVATE ws2_32)
+endif()
