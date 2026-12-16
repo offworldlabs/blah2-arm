@@ -1,5 +1,6 @@
 #include "Capture.h"
 #include "rspduo/RspDuo.h"
+#include "network/Network.h"
 #include "data/TuningLog.h"
 #include "process/utility/TuneState.h"
 #include <iostream>
@@ -9,7 +10,7 @@
 #include <httplib.h>
 
 // constants
-const std::string Capture::VALID_TYPE[1] = {"RspDuo"};
+const std::string Capture::VALID_TYPE[2] = {"RspDuo", "Network"};
 
 // How many times one retune generation is attempted before being given up
 // on. A pending retune is re-attempted on every poll until it succeeds, so
@@ -35,6 +36,17 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
   std::cout << "Setting up device " + type << std::endl;
 
   device = factory_source(type, config, verbose);
+  if (device == nullptr)
+  {
+    std::string valid;
+    for (const std::string &name : VALID_TYPE)
+    {
+      valid += (valid.empty() ? "" : ", ") + name;
+    }
+    std::cerr << "Error: capture type \"" << type << "\" is not one of: "
+      << valid << std::endl;
+    exit(1);
+  }
 
   // capture status thread
   std::thread t1([&]{
@@ -230,27 +242,55 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
   tPeakStatus.join();
 }
 
+/// @brief The RSPduo tuner settings from capture.device. The Network source
+/// sends the same ones to its server, which opens the RSPduo with them.
+static iqstream::Hello read_tuner_settings(c4::yml::NodeRef config)
+{
+    iqstream::Hello settings;
+    config["agcSetPoint"] >> settings.agcSetPoint;
+    config["bandwidthNumber"] >> settings.bandwidthNumber;
+    config["gainReduction"][0] >> settings.gainReductionA;
+    config["gainReduction"][1] >> settings.gainReductionB;
+    config["lnaState"] >> settings.lnaState;
+    config["dabNotch"] >> settings.dabNotch;
+    config["rfNotch"] >> settings.rfNotch;
+    return settings;
+}
+
 std::unique_ptr<Source> Capture::factory_source(const std::string& type, c4::yml::NodeRef config, bool verbose)
 {
     // SDRplay RSPduo
     if (type == VALID_TYPE[0])
     {
-        int agcSetPoint = 0, bandwidthNumber = 0, gainReductionA = 0, gainReductionB = 0, lnaState = 0;
-        bool dabNotch = false, rfNotch = false;
-        config["agcSetPoint"] >> agcSetPoint;
-        config["bandwidthNumber"] >> bandwidthNumber;
-        config["gainReduction"][0] >> gainReductionA;
-        config["gainReduction"][1] >> gainReductionB;
-        config["lnaState"] >> lnaState;
-        config["dabNotch"] >> dabNotch;
-        config["rfNotch"] >> rfNotch;
+        const iqstream::Hello settings = read_tuner_settings(config);
         return std::make_unique<RspDuo>(type, fc, fs, path, &saveIq,
-          agcSetPoint, bandwidthNumber, gainReductionA, gainReductionB, lnaState,
-          dabNotch, rfNotch, verbose);
+          settings.agcSetPoint, settings.bandwidthNumber, settings.gainReductionA,
+          settings.gainReductionB, settings.lnaState, settings.dabNotch,
+          settings.rfNotch, verbose);
     }
 
-    // handle unknown type
-    std::cerr << "Error: Source type does not exist." << std::endl;
+    // IQ stream server: the macOS RSPduo bridge or the synthetic stand-in
+    if (type == VALID_TYPE[1])
+    {
+        const iqstream::Hello settings = read_tuner_settings(config);
+        std::string configHost;
+        long configPort = 0;
+        if (config.has_child("host"))
+        {
+            config["host"] >> configHost;
+        }
+        if (config.has_child("port"))
+        {
+            config["port"] >> configPort;
+        }
+        std::string host;
+        uint16_t port = 0;
+        resolve_capture_address(configHost, configPort, host, port);
+        return std::make_unique<Network>(type, fc, fs, path, &saveIq,
+          host, port, settings, verbose);
+    }
+
+    // unknown type: process() refuses it
     return nullptr;
 }
 
