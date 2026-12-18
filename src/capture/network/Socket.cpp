@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -442,5 +443,95 @@ ptrdiff_t wake_read(Handle readEnd, void *buffer, size_t size)
 }
 
 #endif
+
+namespace
+{
+
+/// @brief getaddrinfo() for a TCP port; free the result with freeaddrinfo().
+/// @return The addresses, or nullptr with error set.
+addrinfo *resolve(const std::string &host, uint16_t port, int flags, std::string &error)
+{
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICSERV | flags;
+#ifdef _WIN32
+  startup();
+#endif
+  addrinfo *result = nullptr;
+  const int rc = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
+  if (rc == 0)
+    return result;
+  error = "cannot resolve " + host + ": " + resolve_error_text(rc);
+  return nullptr;
+}
+
+} // namespace
+
+Handle listen_on(const std::string &host, uint16_t port, std::string &error)
+{
+  addrinfo *addresses = resolve(host, port, 0, error);
+  if (addresses == nullptr)
+    return kInvalid;
+  Handle listening = kInvalid;
+  std::string lastError = "no address";
+  for (addrinfo *ai = addresses; ai != nullptr && listening == kInvalid; ai = ai->ai_next)
+  {
+    const Handle fd = open_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd == kInvalid)
+    {
+      lastError = error_text(last_error());
+      continue;
+    }
+    set_listen_options(fd);
+    if (::bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || ::listen(fd, 8) != 0)
+    {
+      lastError = error_text(last_error());
+      close_socket(fd);
+      continue;
+    }
+    set_socket_flags(fd);
+    listening = fd;
+  }
+  ::freeaddrinfo(addresses);
+  if (listening == kInvalid)
+    error = "cannot listen on " + host + ":" + std::to_string(port) + ": " + lastError;
+  return listening;
+}
+
+uint16_t local_port(Handle socket)
+{
+  sockaddr_storage bound{};
+  socklen_t length = sizeof(bound);
+  if (::getsockname(socket, reinterpret_cast<sockaddr *>(&bound), &length) != 0)
+    return 0;
+  if (bound.ss_family == AF_INET)
+    return ntohs(reinterpret_cast<sockaddr_in *>(&bound)->sin_port);
+  if (bound.ss_family == AF_INET6)
+    return ntohs(reinterpret_cast<sockaddr_in6 *>(&bound)->sin6_port);
+  return 0;
+}
+
+Handle begin_connect(const std::string &address, uint16_t port, std::string &error)
+{
+  addrinfo *target = resolve(address, port, AI_NUMERICHOST, error);
+  if (target == nullptr)
+    return kInvalid;
+  Handle fd = open_socket(target->ai_family, target->ai_socktype, target->ai_protocol);
+  int failure = fd == kInvalid ? last_error() : 0;
+  if (fd != kInvalid)
+  {
+    set_socket_flags(fd);
+    if (::connect(fd, target->ai_addr, target->ai_addrlen) != 0)
+      failure = last_error();
+  }
+  ::freeaddrinfo(target);
+  if (failure == 0 || (fd != kInvalid && connect_pending(failure)))
+    return fd;
+  error = error_text(failure);
+  if (fd != kInvalid)
+    close_socket(fd);
+  return kInvalid;
+}
 
 } // namespace iqstream::net

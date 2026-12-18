@@ -40,6 +40,8 @@ void print_usage(std::ostream &out)
     "levels are powers relative to the reference channel.\n"
     "\n"
     "  --listen HOST:PORT   Address to listen on (default " << kDefaultListen << ")\n"
+    "  --connect ADDR:PORT  Connect to a client that listens there instead; a numeric\n"
+    "                       address\n"
     "  --delay-samples N    Target delay behind the direct path, samples, 0 to "
     << SyntheticScene::kMaxDelaySamples << "\n"
     "                       (default " << defaults.delaySamples << ")\n"
@@ -51,11 +53,13 @@ void print_usage(std::ostream &out)
     << SyntheticScene::kMaxLevelDb << " (default " << defaults.directDb << ")\n"
     "  --seed N             Noise seed; a seed always gives the same samples\n"
     "                       (default " << defaults.seed << ")\n"
+    "  --repeat-second      Work out one second of the scene and repeat it, which\n"
+    "                       leaves the CPU to the client; the Doppler must be whole Hz\n"
     "  --stop-on-stdin-eof  Stop when stdin is closed (for parents without a console)\n"
     "  --help               Show this help\n"
     "\n"
-    "Exit status: 0 after SIGTERM or SIGINT, 1 if it cannot listen, 2 for bad\n"
-    "arguments.\n";
+    "Exit status: 0 after SIGTERM or SIGINT, 1 if it cannot listen (or --connect has\n"
+    "no numeric address), 2 for bad arguments.\n";
 }
 
 int usage_error(const std::string &message)
@@ -94,7 +98,7 @@ bool parse_unsigned(const std::string &text, uint64_t max, uint64_t &value)
 }
 
 /// @brief HOST:PORT, the port last; an IPv6 host may be in brackets.
-bool parse_listen(const std::string &text, std::string &host, uint16_t &port)
+bool parse_address(const std::string &text, std::string &host, uint16_t &port)
 {
   const size_t colon = text.rfind(':');
   if (colon == std::string::npos)
@@ -117,7 +121,9 @@ int main(int argc, char **argv)
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
   SceneSettings settings;
-  std::string listen = kDefaultListen;
+  std::string address = kDefaultListen;
+  bool connect = false;
+  bool repeatSecond = false;
   bool stopOnStdinEof = false;
 
   for (int i = 1; i < argc; i++)
@@ -133,6 +139,11 @@ int main(int argc, char **argv)
       stopOnStdinEof = true;
       continue;
     }
+    if (arg == "--repeat-second")
+    {
+      repeatSecond = true;
+      continue;
+    }
     // --name value, or --name=value.
     std::string name = arg;
     std::string value;
@@ -143,7 +154,7 @@ int main(int argc, char **argv)
       name = arg.substr(0, equals);
       value = arg.substr(equals + 1);
     }
-    if (name != "--listen" && name != "--delay-samples" && name != "--doppler-hz"
+    if (name != "--listen" && name != "--connect" && name != "--delay-samples" && name != "--doppler-hz"
         && name != "--target-db" && name != "--direct-db" && name != "--seed")
       return usage_error("unknown argument: " + arg);
     if (!inlineValue)
@@ -154,12 +165,13 @@ int main(int argc, char **argv)
     }
 
     bool valid = true;
-    if (name == "--listen")
+    if (name == "--listen" || name == "--connect")
     {
       std::string host;
       uint16_t port = 0;
-      valid = parse_listen(value, host, port);
-      listen = value;
+      valid = parse_address(value, host, port);
+      address = value;
+      connect = name == "--connect";
     }
     else if (name == "--delay-samples")
     {
@@ -184,21 +196,25 @@ int main(int argc, char **argv)
       return usage_error("bad value for " + name + ": '" + value + "'");
   }
 
+  if (repeatSecond && settings.dopplerHz != std::round(settings.dopplerHz))
+    return usage_error("--repeat-second needs a whole number of Hz for --doppler-hz");
+
   std::string host;
   uint16_t port = 0;
-  parse_listen(listen, host, port);
+  parse_address(address, host, port);
 
-  SyntheticDevice device(settings);
+  SyntheticDevice device(settings, repeatSecond);
   iqstream::IqStreamServer server(device, host, port);
   iqstream::install_stop_signals(server);
   std::string error;
-  if (!server.listen(error))
+  if (!(connect ? server.connect(error) : server.listen(error)))
   {
     std::cerr << "retina-iq-standin: " << error << std::endl;
     return kExitCannotListen;
   }
   const std::string shownHost = host.find(':') == std::string::npos ? host : "[" + host + "]";
-  std::cerr << "iq-standin: listening on " << shownHost << ":" << server.port()
+  std::cerr << "iq-standin: " << (connect ? "connecting to " : "listening on ") << shownHost
+    << ":" << (connect ? port : server.port())
     << "; target at delay " << settings.delaySamples << " samples, Doppler "
     << settings.dopplerHz << " Hz, " << settings.targetDb << " dB; direct path "
     << settings.directDb << " dB; seed " << settings.seed << std::endl;

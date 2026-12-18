@@ -53,8 +53,8 @@ void log_line(const std::string &line)
 
 } // namespace
 
-SyntheticDevice::SyntheticDevice(const SceneSettings &_settings)
-  : settings(_settings)
+SyntheticDevice::SyntheticDevice(const SceneSettings &_settings, bool _repeatSecond)
+  : settings(_settings), repeatSecond(_repeatSecond)
 {
 }
 
@@ -96,13 +96,29 @@ uint32_t SyntheticDevice::run(IqData *buffer1, IqData *buffer2, std::string &det
   const uint32_t block = std::max<uint32_t>(1, fs / 1000);
   std::vector<std::complex<double>> reference(block);
   std::vector<std::complex<double>> surveillance(block);
+  std::vector<std::complex<float>> secondA(repeatSecond ? fs : 0);
+  std::vector<std::complex<float>> secondB(secondA.size());
+  for (uint32_t done = 0; done < secondA.size();)
+  {
+    const uint32_t n = std::min(block, fs - done);
+    scene->generate(reference.data(), surveillance.data(), n);
+    std::copy_n(reference.begin(), n, secondA.begin() + done);
+    std::copy_n(surveillance.begin(), n, secondB.begin() + done);
+    done += n;
+  }
   Clock::time_point start = Clock::now();
   uint64_t generated = 0;
   bool reportedLate = false;
 
   for (;;)
   {
-    scene->generate(reference.data(), surveillance.data(), block);
+    if (!repeatSecond)
+      scene->generate(reference.data(), surveillance.data(), block);
+    for (uint32_t i = 0; i < block && repeatSecond; i++)
+    {
+      reference[i] = secondA[(generated + i) % fs];
+      surveillance[i] = secondB[(generated + i) % fs];
+    }
     generated += block;
     double blockPeakA = 0.0;
     double blockPeakB = 0.0;

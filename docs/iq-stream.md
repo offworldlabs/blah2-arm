@@ -13,8 +13,28 @@ synthetic stand-in serves generated IQ the same way for tests.
 | Tests | `test/unit/capture/TestIqStream.cpp` |
 
 The server listens (default `127.0.0.1:30120`), blah2 is the client and
-reconnects. blah2 owns the tuner settings and sends them in HELLO, so the
-server needs no config of its own.
+reconnects. The connection can also be made the other way round, see
+[Who connects](#who-connects). blah2 owns the tuner settings and sends them in
+HELLO, so the server needs no config of its own.
+
+## Who connects
+
+Normally blah2 connects to the server. With `BLAH2_CAPTURE_LISTEN=true` (or
+`listen: true` in `capture.device`) blah2 listens on `BLAH2_CAPTURE_HOST` and
+`BLAH2_CAPTURE_PORT` instead, and the server connects to it, started with
+`--connect <address:port>`. Only the TCP connection turns round: blah2 is still
+the client, sends HELLO first, and the messages are the same.
+
+Docker Desktop on Windows needs this. A connection that a container opens to
+Windows goes through
+[Docker Desktop's own TCP/IP stack](https://www.docker.com/blog/how-docker-desktop-networking-works-under-the-hood/)
+and takes far more CPU than one that Windows opens to a container. Measured
+with Docker Desktop 4.103 on a 2-core Windows machine, at 2 MHz (16 MB/s) with
+blah2 processing the stream: 53% of the samples arrived when blah2 connected,
+all of them when the other end did.
+
+The server tries again every second while nobody listens, and after a stream
+ends. While the device cannot be opened, the wait grows to 5 s.
 
 ## Messages, version 1
 
@@ -128,7 +148,7 @@ costs nothing. A frame is at most 2 MiB plus 64 bytes.
   running and retries on the next HELLO.
 - One client at a time. A second client gets ERROR `busy` and is closed; the
   first keeps streaming.
-- The client sends HELLO within 5 s of connecting, else it is closed. HELLO
+- The client sends HELLO within 5 s of the connection, else it is closed. HELLO
   runs the readiness check and opens the device with exactly its settings. On
   failure: ERROR with the code and detail, close, and the state becomes that
   code's name (`bad-settings`: state `waiting`, detail `bad-settings: ...`).
@@ -179,7 +199,7 @@ streaming. Logs go to stderr.
 | `detail` | Why, for a failure state; empty otherwise |
 | `source` | `rspduo` or `synthetic` |
 | `fs`, `fc` | The device's values while it is open, else 0 |
-| `client` | A client is connected |
+| `client` | A client is connected; for a server that connects, one that has sent its HELLO |
 | `samples` | Samples per channel sent since the process started |
 | `gaps` | Losses since the process started: send-queue drops (the client sees a `seq` jump) and capture-buffer overruns (logged; `seq` cannot show them) |
 

@@ -52,10 +52,16 @@ runtime, and loads the library as it is. RETINA Node's release build
 
 ```sh
 retina-sdr-bridge [--listen <host:port>] [--stop-on-stdin-eof]   # default 127.0.0.1:30120
+retina-sdr-bridge --connect <address:port> [--stop-on-stdin-eof]
 ```
 
 One client at a time. Keep it on loopback: blah2 runs with host networking and
 connects to `127.0.0.1`.
+
+With `--connect` the bridge connects to a blah2 that listens
+(`BLAH2_CAPTURE_LISTEN=true`), and keeps trying until one does. Docker Desktop
+on Windows needs that to keep up with the radio: see "Who connects" in
+docs/iq-stream.md.
 
 - stdout: one JSON status line per change and every 5 s while streaming. The
   fields are listed under "Status lines" in docs/iq-stream.md. States:
@@ -63,7 +69,8 @@ connects to `127.0.0.1`.
   `device-error`, `stopped`.
 - stderr: logs.
 - SIGTERM or SIGINT stops the device, prints state `stopped` and exits 0.
-  Exit 1: cannot listen. Exit 2: bad arguments.
+  Exit 1: cannot listen, or `--connect` was not given a numeric address.
+  Exit 2: bad arguments.
 - `--stop-on-stdin-eof` (off by default) also stops it that way when stdin
   reaches end of file: a parent without a console keeps a pipe to stdin open
   and closes it to stop the bridge, which then also stops if the parent dies.
@@ -134,7 +141,7 @@ SDRplay's library prints goes to stderr.
 - USB transfer mode (isochronous, as on the Pi).
 - A/B sample alignment.
 - Real retune and overload reporting.
-- A sustained 2 MS/s per channel.
+- A sustained 2 MS/s per channel from a real RSPduo.
 - Stop and reconnect timing with a real device (set-up takes about 1 s).
 - Recovery after an SDRplay error part way through set-up.
 - On Windows, anything past the install checks: the bridge has not run with

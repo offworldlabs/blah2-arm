@@ -3,9 +3,9 @@
 /// @brief A capture source that receives two-channel IQ over TCP from an IQ
 /// stream server: the macOS RSPduo bridge, or the synthetic stand-in. See
 /// docs/iq-stream.md.
-/// @details process() connects, sends HELLO with the tuner settings, and
-/// pushes every DATA frame into the buffers the way RspDuo does. Any failure
-/// (refused connection, server ERROR, a frame at the wrong fs or fc, a broken
+/// @details process() connects, or with listen set waits for the server to
+/// connect, sends HELLO with the tuner settings, and pushes every DATA frame
+/// into the buffers the way RspDuo does. Any failure (refused connection, server ERROR, a frame at the wrong fs or fc, a broken
 /// stream) drops the connection and retries after 1 s, rising to 5 s; it never
 /// exits. Std and sockets only (POSIX or Winsock, see Socket.h), so it also
 /// builds outside blah2.
@@ -31,11 +31,15 @@ class Network : public Source
 private:
   using Clock = std::chrono::steady_clock;
 
-  /// @brief Server host name or address, resolved on every connect.
+  /// @brief Server host name or address, resolved on every connect; with
+  /// listening set, the address to listen on.
   std::string host;
 
-  /// @brief Server TCP port.
+  /// @brief TCP port of the server, or to listen on.
   uint16_t port;
+
+  /// @brief The server connects to this end, not the other way round.
+  bool listening;
 
   /// @brief Enable verbose logging output.
   bool verbose;
@@ -95,6 +99,7 @@ private:
   unsigned long overloadBaseB = 0;
 
   // process() thread only.
+  iqstream::net::Handle listenFd = iqstream::net::kInvalid;
   iqstream::Decoder decoder;
   iqstream::Message message;
   std::vector<uint8_t> readBuffer;
@@ -111,6 +116,11 @@ private:
   /// @param error Set to the reason on failure.
   /// @return The connected non-blocking socket, or kInvalid.
   iqstream::net::Handle connect_socket(std::string &error);
+
+  /// @brief Wait on host:port for the server to connect, until stop().
+  /// @param error Set to the reason on failure.
+  /// @return The connected non-blocking socket, or kInvalid.
+  iqstream::net::Handle accept_socket(std::string &error);
 
   /// @brief Run one connection from HELLO until it fails or stop().
   /// @return True if it streamed (accepted at least one DATA frame).
@@ -150,11 +160,13 @@ public:
   /// @param port Server TCP port.
   /// @param settings The tuner settings sent in HELLO; its fs/fc are replaced
   /// by the fs/fc arguments.
+  /// @param listen Listen on host:port for the server instead of connecting
+  /// to it.
   /// @param verbose Enable verbose logging output.
   /// @return The object.
   Network(std::string type, uint32_t fc, uint32_t fs, std::string path,
     bool *saveIq, std::string host, uint16_t port, iqstream::Hello settings,
-    bool verbose = false);
+    bool listen = false, bool verbose = false);
 
   /// @brief Destructor. Call only after process() has returned.
   ~Network() override;
@@ -169,7 +181,7 @@ public:
   /// @return Void.
   void stop() override;
 
-  /// @brief Connect, send HELLO, push DATA into the buffers, and reconnect
+  /// @brief Connect (or be connected to), send HELLO, push DATA into the buffers, and reconnect
   /// after any failure. Returns only after stop().
   /// @param buffer1 Buffer for reference samples.
   /// @param buffer2 Buffer for surveillance samples.
@@ -235,5 +247,11 @@ std::string resolve_capture_type(const std::string &configType);
 /// @param port Set to the port to connect to.
 void resolve_capture_address(const std::string &configHost, long configPort,
   std::string &host, uint16_t &port);
+
+/// @brief Whether the Network source waits for the server to connect.
+/// @param configListen capture.device.listen, false if absent.
+/// @return BLAH2_CAPTURE_LISTEN when it is "true" or "false", else
+/// configListen; any other non-empty value warns on stderr.
+bool resolve_capture_listen(bool configListen);
 
 #endif

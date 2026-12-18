@@ -286,8 +286,13 @@ std::unique_ptr<Source> Capture::factory_source(const std::string& type, c4::yml
         std::string host;
         uint16_t port = 0;
         resolve_capture_address(configHost, configPort, host, port);
+        bool configListen = false;
+        if (config.has_child("listen"))
+        {
+            config["listen"] >> configListen;
+        }
         return std::make_unique<Network>(type, fc, fs, path, &saveIq,
-          host, port, settings, verbose);
+          host, port, settings, resolve_capture_listen(configListen), verbose);
     }
 
     // unknown type: process() refuses it

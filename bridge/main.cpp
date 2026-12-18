@@ -2,8 +2,8 @@
 /// @brief retina-sdr-bridge: serves an SDRplay RSPduo to blah2 over the IQ
 /// stream protocol (docs/iq-stream.md). JSON status lines go to stdout, logs
 /// to stderr. Exit 0 after SIGTERM/SIGINT (Windows: a console control event)
-/// or, with --stop-on-stdin-eof, when stdin closes; 1 if it cannot listen, 2
-/// on bad arguments.
+/// or, with --stop-on-stdin-eof, when stdin closes; 1 if it cannot listen (or,
+/// with --connect, has no numeric address to connect to), 2 on bad arguments.
 
 #include "RspDuoDevice.h"
 
@@ -90,9 +90,13 @@ private:
 
 void usage(std::ostream &out)
 {
-  out << "Usage: retina-sdr-bridge [--listen <host:port>] [--stop-on-stdin-eof]\n"
+  out << "Usage: retina-sdr-bridge [--listen <host:port> | --connect <address:port>]\n"
+         "                         [--stop-on-stdin-eof]\n"
          "Serves an SDRplay RSPduo to blah2 over the IQ stream protocol.\n"
          "  --listen <host:port>  address to listen on (default " << kDefaultListen << ")\n"
+         "  --connect <address:port>\n"
+         "                        connect to a blah2 that listens there (BLAH2_CAPTURE_LISTEN=true)\n"
+         "                        instead of listening; a numeric address\n"
          "  --stop-on-stdin-eof   stop when stdin closes (for a parent without a console)\n"
          "  --help                show this help\n"
          "JSON status lines go to stdout, logs to stderr.\n";
@@ -166,7 +170,8 @@ int keep_stdout_for_status()
 
 int main(int argc, char **argv)
 {
-  std::string listen = kDefaultListen;
+  std::string address;
+  bool connect = false;
   bool stopOnStdinEof = false;
   for (int i = 1; i < argc; i++)
   {
@@ -176,11 +181,17 @@ int main(int argc, char **argv)
       usage(std::cout);
       return 0;
     }
-    if (arg == "--listen" && i + 1 < argc)
-      listen = argv[++i];
-    else if (arg.rfind("--listen=", 0) == 0)
-      listen = arg.substr(9);
-    else if (arg == "--stop-on-stdin-eof")
+    const size_t equals = arg.find('=');
+    const std::string name = arg.substr(0, equals);
+    if ((name == "--listen" || name == "--connect") && address.empty()
+        && (equals != std::string::npos || i + 1 < argc))
+    {
+      address = equals != std::string::npos ? arg.substr(equals + 1) : argv[++i];
+      connect = name == "--connect";
+      if (!address.empty())
+        continue;
+    }
+    if (arg == "--stop-on-stdin-eof")
       stopOnStdinEof = true;
     else
     {
@@ -189,11 +200,13 @@ int main(int argc, char **argv)
       return 2;
     }
   }
+  if (address.empty())
+    address = kDefaultListen;
   std::string host;
   uint16_t port = 0;
-  if (!parse_address(listen, host, port))
+  if (!parse_address(address, host, port))
   {
-    std::cerr << "retina-sdr-bridge: bad listen address: " << listen << "\n";
+    std::cerr << "retina-sdr-bridge: bad address: " << address << "\n";
     usage(std::cerr);
     return 2;
   }
@@ -215,12 +228,12 @@ int main(int argc, char **argv)
   iqstream::IqStreamServer server(device, host, port, statusOut);
   iqstream::install_stop_signals(server);
   std::string error;
-  if (!server.listen(error))
+  if (!(connect ? server.connect(error) : server.listen(error)))
   {
     log_line(error);
     return 1;
   }
-  log_line("listening on " + listen + (port == 0 ? " (port " + std::to_string(server.port()) + ")" : ""));
+  log_line((connect ? "connecting to " : "listening on ") + address + (port == 0 ? " (port " + std::to_string(server.port()) + ")" : ""));
   if (stopOnStdinEof)
     iqstream::stop_on_stdin_eof(server);
   server.run();

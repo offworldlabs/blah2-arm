@@ -56,11 +56,13 @@ tools/iq-standin/build/retina-iq-standin --listen 127.0.0.1:30120
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--listen HOST:PORT` | `127.0.0.1:30120` | Address to listen on |
+| `--connect ADDR:PORT` | | Connect to a blah2 that listens there (`BLAH2_CAPTURE_LISTEN=true`) instead of listening; a numeric address |
 | `--delay-samples N` | 60 | Target delay behind the direct path, samples, 0 to 1000000 |
 | `--doppler-hz HZ` | 120 | Target Doppler shift, Hz; a HELLO whose fs/2 is not above it gets `bad-settings` |
 | `--target-db DB` | -70 | Target level, dB relative to the reference, -200 to 0 |
 | `--direct-db DB` | -10 | Direct path level, dB relative to the reference, -200 to 0 |
 | `--seed N` | 1 | Noise seed |
+| `--repeat-second` | off | Work out one second of the scene and repeat it. Generating the scene live takes most of a slow CPU core, which a real radio would leave to blah2. `--doppler-hz` must be a whole number |
 | `--stop-on-stdin-eof` | off | Stop like SIGTERM when stdin reaches end of file; needs a stdin the parent keeps open |
 | `--help` | | Print the usage |
 
@@ -70,7 +72,8 @@ later frames carry its fc; gains and LNA state are ignored.
 stdout carries only the JSON status lines (`"source":"synthetic"`), one per
 state change and every 5 s while streaming; logs go to stderr. See "Status
 lines" in `docs/iq-stream.md`. SIGTERM or SIGINT prints state `stopped` and
-exits 0. Exit 1 means it could not listen, 2 bad arguments.
+exits 0. Exit 1 means it could not listen (or `--connect` has no numeric
+address), 2 bad arguments.
 
 To feed blah2, run it with `BLAH2_CAPTURE_TYPE=Network` and
 `BLAH2_CAPTURE_HOST` / `BLAH2_CAPTURE_PORT` pointing at the stand-in.

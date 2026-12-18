@@ -101,9 +101,9 @@ bool parse_port(const std::string &text, uint16_t &port)
 
 Network::Network(std::string _type, uint32_t _fc, uint32_t _fs,
   std::string _path, bool *_saveIq, std::string _host, uint16_t _port,
-  iqstream::Hello settings, bool _verbose)
+  iqstream::Hello settings, bool _listen, bool _verbose)
   : Source(_type, _fc, _fs, _path, _saveIq), host(std::move(_host)),
-    port(_port), verbose(_verbose), tuning(settings), reportedFc(_fc),
+    port(_port), listening(_listen), verbose(_verbose), tuning(settings), reportedFc(_fc),
     readBuffer(kReadChunk)
 {
   tuning.fs = _fs;
@@ -127,8 +127,8 @@ Network::~Network()
 
 void Network::start()
 {
-  log_info("Capture from the IQ stream server at " + host + ":"
-    + std::to_string(port));
+  log_info((listening ? "Capture from the IQ stream server that connects to "
+      : "Capture from the IQ stream server at ") + host + ":" + std::to_string(port));
 }
 
 void Network::stop()
@@ -149,21 +149,28 @@ void Network::process(IqData *buffer1, IqData *buffer2)
   while (!stopRequested.load())
   {
     if (verbose)
-      log_info("Connecting to " + host + ":" + std::to_string(port));
+      log_info((listening ? "Waiting on " : "Connecting to ") + host + ":" + std::to_string(port));
     std::string error;
-    const net::Handle fd = connect_socket(error);
+    const net::Handle fd = listening ? accept_socket(error) : connect_socket(error);
     bool streamed = false;
     if (fd != net::kInvalid)
       streamed = run_connection(fd, buffer1, buffer2);
     else if (!stopRequested.load())
-      note_failure("Cannot connect to " + host + ":" + std::to_string(port) + ": " + error);
+      note_failure(listening ? error
+        : "Cannot connect to " + host + ":" + std::to_string(port) + ": " + error);
     if (stopRequested.load())
       break;
+    // The end that connects sets the pace of the retries.
+    if (listening && fd != net::kInvalid)
+      continue;
     if (streamed)
       delay = kFirstRetry;
     wait(delay);
     delay = std::min(delay * 2, kMaxRetry);
   }
+  if (listenFd != net::kInvalid)
+    net::close_socket(listenFd);
+  listenFd = net::kInvalid;
 }
 
 void Network::wait(milliseconds delay)
@@ -245,6 +252,38 @@ net::Handle Network::connect_socket(std::string &error)
   }
   ::freeaddrinfo(result);
   return connected;
+}
+
+net::Handle Network::accept_socket(std::string &error)
+{
+  if (listenFd == net::kInvalid)
+    listenFd = net::listen_on(host, port, error);
+  while (listenFd != net::kInvalid && !stopRequested.load())
+  {
+    pollfd fds[2] = {{listenFd, POLLIN, 0}, {wakePipe[0], POLLIN, 0}};
+    const int ready = net::poll(fds, 2, kPollTimeoutMs);
+    if (ready > 0 && (fds[1].revents & POLLIN))
+      drain_pipe(wakePipe[0]);
+    if (ready == 0 || (ready > 0 && fds[0].revents == 0))
+      continue;
+    if (ready > 0)
+    {
+      const net::Handle fd = ::accept(listenFd, nullptr, nullptr);
+      if (fd != net::kInvalid)
+      {
+        net::set_socket_flags(fd);
+        return fd;
+      }
+    }
+    const int failure = net::last_error();
+    if (net::would_block(failure) || net::interrupted(failure) || net::accept_aborted(failure))
+      continue;
+    error = "waiting for the server on " + host + ":" + std::to_string(port) + " failed: "
+      + net::error_text(failure);
+    net::close_socket(listenFd);
+    listenFd = net::kInvalid;
+  }
+  return net::kInvalid;
 }
 
 bool Network::run_connection(net::Handle fd, IqData *buffer1, IqData *buffer2)
@@ -620,4 +659,17 @@ void resolve_capture_address(const std::string &configHost, long configPort,
       << ": not a port number (1-65535)" << std::endl;
   }
   port = kDefaultPort;
+}
+
+bool resolve_capture_listen(bool configListen)
+{
+  const char *value = env_value("BLAH2_CAPTURE_LISTEN");
+  if (value == nullptr)
+    return configListen;
+  const std::string text = value;
+  if (text == "true" || text == "false")
+    return text == "true";
+  std::cerr << "[Network] Ignoring BLAH2_CAPTURE_LISTEN=\"" << text
+    << "\": not true or false" << std::endl;
+  return configListen;
 }

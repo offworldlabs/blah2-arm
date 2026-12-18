@@ -1,7 +1,8 @@
 // The bridge's stream path without a radio: IqStreamServer serves a device
 // that pushes a known ramp on both channels, blah2's Network source reads it
 // over loopback TCP, and every sample arrives once, in order, on its own
-// channel, with no seq gap, from a device opened with exactly the HELLO.
+// channel, with no seq gap, from a device opened with exactly the HELLO. Once
+// with the source connecting to the server, once the other way round.
 #include "capture/network/IqDevice.h"
 #include "capture/network/IqStreamServer.h"
 #include "capture/network/Network.h"
@@ -79,62 +80,75 @@ private:
   std::atomic<bool> stopped{false};
 };
 
+static void stream(bool serverConnects)
+{
+  FakeDevice device;
+  std::ostringstream statusLines;
+  std::string error;
+  uint16_t port = 0;
+  if (serverConnects)
+  {
+    const net::Handle spare = net::listen_on("127.0.0.1", 0, error);
+    port = net::local_port(spare);
+    net::close_socket(spare);
+  }
+  IqStreamServer server(device, "127.0.0.1", port, statusLines);
+  require(serverConnects ? server.connect(error) : server.listen(error), "start: " + error);
+  std::thread serverThread([&server] { server.run(); });
+
+  Hello settings;
+  settings.agcSetPoint = -30;
+  settings.bandwidthNumber = 50;
+  settings.gainReductionA = 40;
+  settings.gainReductionB = 52;
+  settings.lnaState = 4;
+  settings.dabNotch = true;
+  settings.rfNotch = false;
+  bool saveIq = false;
+  Network network("Network", 204640000, 2000000, "", &saveIq, "127.0.0.1",
+    serverConnects ? port : server.port(), settings, serverConnects);
+  IqData buffer1(2 * kSamples);
+  IqData buffer2(2 * kSamples);
+  std::thread clientThread([&] { network.process(&buffer1, &buffer2); });
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (network.samples_received() < kSamples && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  network.stop();
+  clientThread.join();
+  server.request_stop();
+  serverThread.join();
+
+  require(network.samples_received() == kSamples,
+    "samples received: " + std::to_string(network.samples_received()) + ", expected 4096");
+  require(network.gaps() == 0, "seq gaps: " + std::to_string(network.gaps()));
+
+  const Hello seen = device.seen();
+  require(seen.fs == 2000000 && seen.fc == 204640000, "HELLO fs/fc");
+  require(seen.agcSetPoint == -30 && seen.bandwidthNumber == 50, "HELLO AGC");
+  require(seen.gainReductionA == 40 && seen.gainReductionB == 52 && seen.lnaState == 4,
+    "HELLO gains");
+  require(seen.dabNotch && !seen.rfNotch, "HELLO notches");
+
+  require(buffer1.get_length() == kSamples && buffer2.get_length() == kSamples,
+    "buffered samples");
+  require(buffer1[0] == Sample(0, -1) && buffer2[0] == Sample(10000, -10001), "first sample");
+  require(buffer1[4095] == Sample(4095, -4096) && buffer2[4095] == Sample(14095, -14096),
+    "last sample");
+  for (uint32_t k = 0; k < kSamples; k++)
+  {
+    require(buffer1[k] == Sample(k, -1.0 - k), "channel A sample " + std::to_string(k));
+    require(buffer2[k] == Sample(10000.0 + k, -10001.0 - k),
+      "channel B sample " + std::to_string(k));
+  }
+}
+
 int main()
 {
   try
   {
-    FakeDevice device;
-    std::ostringstream statusLines;
-    IqStreamServer server(device, "127.0.0.1", 0, statusLines);
-    std::string error;
-    require(server.listen(error), "listen: " + error);
-    std::thread serverThread([&server] { server.run(); });
-
-    Hello settings;
-    settings.agcSetPoint = -30;
-    settings.bandwidthNumber = 50;
-    settings.gainReductionA = 40;
-    settings.gainReductionB = 52;
-    settings.lnaState = 4;
-    settings.dabNotch = true;
-    settings.rfNotch = false;
-    bool saveIq = false;
-    Network network("Network", 204640000, 2000000, "", &saveIq, "127.0.0.1",
-      server.port(), settings);
-    IqData buffer1(2 * kSamples);
-    IqData buffer2(2 * kSamples);
-    std::thread clientThread([&] { network.process(&buffer1, &buffer2); });
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (network.samples_received() < kSamples && std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    network.stop();
-    clientThread.join();
-    server.request_stop();
-    serverThread.join();
-
-    require(network.samples_received() == kSamples,
-      "samples received: " + std::to_string(network.samples_received()) + ", expected 4096");
-    require(network.gaps() == 0, "seq gaps: " + std::to_string(network.gaps()));
-
-    const Hello seen = device.seen();
-    require(seen.fs == 2000000 && seen.fc == 204640000, "HELLO fs/fc");
-    require(seen.agcSetPoint == -30 && seen.bandwidthNumber == 50, "HELLO AGC");
-    require(seen.gainReductionA == 40 && seen.gainReductionB == 52 && seen.lnaState == 4,
-      "HELLO gains");
-    require(seen.dabNotch && !seen.rfNotch, "HELLO notches");
-
-    require(buffer1.get_length() == kSamples && buffer2.get_length() == kSamples,
-      "buffered samples");
-    require(buffer1[0] == Sample(0, -1) && buffer2[0] == Sample(10000, -10001), "first sample");
-    require(buffer1[4095] == Sample(4095, -4096) && buffer2[4095] == Sample(14095, -14096),
-      "last sample");
-    for (uint32_t k = 0; k < kSamples; k++)
-    {
-      require(buffer1[k] == Sample(k, -1.0 - k), "channel A sample " + std::to_string(k));
-      require(buffer2[k] == Sample(10000.0 + k, -10001.0 - k),
-        "channel B sample " + std::to_string(k));
-    }
+    stream(false);
+    stream(true);
   }
   catch (const std::exception &e)
   {

@@ -44,6 +44,13 @@ constexpr milliseconds kPumpInterval{5};
 // DATA's peak levels are the highest reading over this span: blah2 reads a
 // local RSPduo's peak once a second, and the RSPduo holds it between reads.
 constexpr seconds kPeakWindow{1};
+// Connecting to the client: how long an attempt may take, the wait after one
+// that failed or a stream that ended, and the most it grows to while the
+// device cannot be opened.
+constexpr seconds kDialTimeout{3};
+constexpr seconds kFirstRedial{1};
+constexpr seconds kMaxRedial{5};
+constexpr seconds kUnreachableLogInterval{60};
 constexpr int kPollTimeoutMs = 100;
 constexpr int kErrorSendTimeoutMs = 500;
 constexpr size_t kMaxLingering = 8;
@@ -191,9 +198,9 @@ void on_stop_signal(int)
 
 } // namespace
 
-IqStreamServer::IqStreamServer(IqDevice &_device, std::string listenHost,
-  uint16_t listenPort, std::ostream &_statusOut)
-  : device(_device), host(std::move(listenHost)), requestedPort(listenPort),
+IqStreamServer::IqStreamServer(IqDevice &_device, std::string _host,
+  uint16_t _port, std::ostream &_statusOut)
+  : device(_device), host(std::move(_host)), addressPort(_port),
     statusOut(_statusOut), readBuffer(kReadChunk)
 {
   net::open_wake(wakePipe);
@@ -209,8 +216,9 @@ IqStreamServer::~IqStreamServer()
   end_session("server destroyed");
   for (const Lingering &l : lingering)
     net::close_socket(l.fd);
-  if (listenFd != net::kInvalid)
-    net::close_socket(listenFd);
+  for (const net::Handle fd : {listenFd, dialFd})
+    if (fd != net::kInvalid)
+      net::close_socket(fd);
   for (const net::Handle fd : wakePipe)
     if (fd != net::kInvalid)
       net::close_socket(fd);
@@ -223,9 +231,9 @@ bool IqStreamServer::listen(std::string &error)
     error = "cannot create the wake pipe";
     return false;
   }
-  if (listenFd != net::kInvalid)
+  if (listenFd != net::kInvalid || dialing)
   {
-    error = "already listening";
+    error = "already started";
     return false;
   }
   if (host.empty())
@@ -233,50 +241,36 @@ bool IqStreamServer::listen(std::string &error)
     error = "listen host is empty";
     return false;
   }
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_NUMERICSERV;
-  addrinfo *result = nullptr;
-  const std::string service = std::to_string(requestedPort);
-  const int rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
-  if (rc != 0)
-  {
-    error = "cannot resolve " + host + ": " + net::resolve_error_text(rc);
-    return false;
-  }
-  std::string lastError = "no address";
-  for (addrinfo *ai = result; ai != nullptr && listenFd == net::kInvalid; ai = ai->ai_next)
-  {
-    const net::Handle fd = net::open_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd == net::kInvalid)
-    {
-      lastError = net::error_text(net::last_error());
-      continue;
-    }
-    net::set_listen_options(fd);
-    if (::bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || ::listen(fd, 8) != 0)
-    {
-      lastError = net::error_text(net::last_error());
-      net::close_socket(fd);
-      continue;
-    }
-    net::set_socket_flags(fd);
-    sockaddr_storage bound{};
-    socklen_t boundLength = sizeof(bound);
-    ::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &boundLength);
-    if (bound.ss_family == AF_INET)
-      boundPort = ntohs(reinterpret_cast<sockaddr_in *>(&bound)->sin_port);
-    else if (bound.ss_family == AF_INET6)
-      boundPort = ntohs(reinterpret_cast<sockaddr_in6 *>(&bound)->sin6_port);
-    listenFd = fd;
-  }
-  ::freeaddrinfo(result);
+  listenFd = net::listen_on(host, addressPort, error);
   if (listenFd == net::kInvalid)
+    return false;
+  boundPort = net::local_port(listenFd);
+  return true;
+}
+
+bool IqStreamServer::connect(std::string &error)
+{
+  if (wakePipe[0] == net::kInvalid)
   {
-    error = "cannot listen on " + host + ":" + service + ": " + lastError;
+    error = "cannot create the wake pipe";
     return false;
   }
+  if (listenFd != net::kInvalid || dialing)
+  {
+    error = "already started";
+    return false;
+  }
+  if (addressPort == 0)
+  {
+    error = "cannot connect to port 0";
+    return false;
+  }
+  // The first attempt; it also refuses anything but a numeric address.
+  dialFd = net::begin_connect(host, addressPort, error);
+  if (dialFd == net::kInvalid)
+    return false;
+  dialStarted = Clock::now();
+  dialing = true;
   return true;
 }
 
@@ -298,9 +292,9 @@ void IqStreamServer::run()
   {
     ~Returned() { g_runReturned.store(true); }
   } returned;
-  if (listenFd == net::kInvalid)
+  if (listenFd == net::kInvalid && !dialing)
   {
-    log_line("run() needs a successful listen() first");
+    log_line("run() needs a successful listen() or connect() first");
     return;
   }
   std::string why;
@@ -327,7 +321,10 @@ void IqStreamServer::run()
     // socket added while handling this round is polled from the next one.
     fds.clear();
     fds.push_back({wakePipe[0], POLLIN, 0});
-    fds.push_back({listenFd, POLLIN, 0});
+    if (dialing)
+      fds.push_back({dialFd, POLLOUT, 0});
+    else
+      fds.push_back({listenFd, POLLIN, 0});
     fds.push_back({clientFd, POLLIN, 0});
     for (const Lingering &l : lingering)
       fds.push_back({l.fd, POLLIN, 0});
@@ -362,7 +359,9 @@ void IqStreamServer::run()
       read_client();
     if (clientFd != net::kInvalid && streaming)
       write_client();
-    if (ready > 0 && (fds[1].revents & POLLIN))
+    if (dialing)
+      dial(ready > 0 ? fds[1].revents : 0);
+    else if (ready > 0 && (fds[1].revents & POLLIN))
       accept_clients();
 
     const Clock::time_point now = Clock::now();
@@ -395,8 +394,62 @@ void IqStreamServer::run()
   state = "stopped";
   detail.clear();
   publish(false);
-  net::close_socket(listenFd);
-  listenFd = net::kInvalid;
+  for (net::Handle *fd : {&listenFd, &dialFd})
+  {
+    if (*fd != net::kInvalid)
+      net::close_socket(*fd);
+    *fd = net::kInvalid;
+  }
+  dialing = false;
+}
+
+void IqStreamServer::dial(int revents)
+{
+  if (clientFd != net::kInvalid)
+    return;
+  const Clock::time_point now = Clock::now();
+  std::string error;
+  if (dialFd == net::kInvalid)
+  {
+    if (now < nextDial)
+      return;
+    dialFd = net::begin_connect(host, addressPort, error);
+    dialStarted = now;
+    if (dialFd == net::kInvalid)
+      note_unreachable(error);
+    return;
+  }
+  int result = 0;
+  if (revents & (POLLOUT | POLLERR | POLLHUP))
+    result = net::connect_result(dialFd);
+  else if (now - dialStarted > kDialTimeout)
+    result = net::timed_out_error();
+  else
+    return;
+  if (result != 0)
+  {
+    error = net::error_text(result);
+    net::close_socket(dialFd);
+    dialFd = net::kInvalid;
+    note_unreachable(error);
+    return;
+  }
+  clientFd = dialFd;
+  dialFd = net::kInvalid;
+  acceptedAt = now;
+  decoder.reset();
+}
+
+void IqStreamServer::note_unreachable(const std::string &why)
+{
+  const Clock::time_point now = Clock::now();
+  nextDial = now + kFirstRedial;
+  if (unreachable && now - unreachableLogged < kUnreachableLogInterval)
+    return;
+  log_line("no client at " + host + ":" + std::to_string(addressPort) + ": " + why
+    + (unreachable ? "; still trying" : "; trying every second"));
+  unreachable = true;
+  unreachableLogged = now;
 }
 
 void IqStreamServer::accept_clients()
@@ -537,6 +590,7 @@ void IqStreamServer::handle(const Message &m)
 
 void IqStreamServer::open_device(const Hello &hello)
 {
+  unreachable = false;
   std::string why;
   uint32_t code = 0;
   try
@@ -557,9 +611,12 @@ void IqStreamServer::open_device(const Hello &hello)
     encode_error(bytes, {code, why});
     send_bounded(clientFd, bytes.data(), bytes.size(), kErrorSendTimeoutMs);
     close_client(true);
+    nextDial = Clock::now() + redialDelay;
+    redialDelay = std::min(redialDelay * 2, kMaxRedial);
     enter_error_state(code, why);
     return;
   }
+  redialDelay = kFirstRedial;
 
   const uint32_t samples = std::clamp(device.fs(), kMinBufferSamples, kMaxBufferSamples);
   buffer1 = std::make_unique<IqData>(samples);
@@ -633,7 +690,17 @@ void IqStreamServer::end_session(const std::string &why)
 {
   if (clientFd == net::kInvalid && !streaming)
     return;
+  if (dialing && !streaming)
+  {
+    // No HELLO came: whatever took the connection is not a client yet, such
+    // as a container port forwarder whose container has not started.
+    close_client(false);
+    if (!stopRequested.load())
+      note_unreachable(why);
+    return;
+  }
   log_line("session ended: " + why);
+  nextDial = Clock::now() + kFirstRedial;
   uint32_t code = 0;
   std::string reason;
   if (streaming)
@@ -793,7 +860,8 @@ void IqStreamServer::enter_error_state(uint32_t code, const std::string &why)
 
 void IqStreamServer::publish(bool periodic)
 {
-  const bool client = clientFd != net::kInvalid;
+  // A connection this end made counts once the client has sent its HELLO.
+  const bool client = dialing ? streaming : clientFd != net::kInvalid;
   const uint32_t fs = streaming ? device.fs() : 0;
   const uint32_t fc = streaming ? device.fc() : 0;
   if (!periodic && printedOnce && state == lastState && detail == lastDetail

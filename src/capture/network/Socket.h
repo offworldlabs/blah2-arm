@@ -95,6 +95,22 @@ std::string error_text(int error);
 /// @brief gai_strerror() for a getaddrinfo() result; on Windows error_text().
 std::string resolve_error_text(int code);
 
+/// @brief Listen on host:port, with set_listen_options() and
+/// set_socket_flags(): the first address host resolves to that can be bound.
+/// @param error Set to the reason on failure.
+/// @return The listening socket, or kInvalid.
+Handle listen_on(const std::string &host, uint16_t port, std::string &error);
+
+/// @brief The local port of a bound socket, 0 if unknown.
+uint16_t local_port(Handle socket);
+
+/// @brief Begin a non-blocking connect to a numeric address; host names are
+/// refused. Once poll() reports the socket writable or failed,
+/// connect_result() has the outcome.
+/// @param error Set to the reason on failure.
+/// @return The socket, or kInvalid.
+Handle begin_connect(const std::string &address, uint16_t port, std::string &error);
+
 /// @brief Make the wake channel: wake(pair[1]) makes pair[0] poll readable.
 /// POSIX: pipe(), both ends non-blocking and close-on-exec. Windows: a
 /// connected loopback TCP pair, both ends non-blocking and not inherited.
