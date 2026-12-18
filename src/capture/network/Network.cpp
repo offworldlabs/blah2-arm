@@ -5,16 +5,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <stdexcept>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace
 {
@@ -40,33 +52,12 @@ constexpr size_t kMaxPendingTunes = 64;
 constexpr const char *kDefaultHost = "127.0.0.1";
 constexpr uint16_t kDefaultPort = 30120;
 
-// A server that has gone away must never raise SIGPIPE: MSG_NOSIGNAL per send
-// where it exists (Linux), SO_NOSIGPIPE per socket on macOS.
-#ifdef MSG_NOSIGNAL
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
+namespace net = iqstream::net;
 
-void set_flags(int fd)
-{
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-  fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
-}
-
-void set_socket_flags(int fd)
-{
-  set_flags(fd);
-#ifdef SO_NOSIGPIPE
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-}
-
-void drain_pipe(int fd)
+void drain_pipe(net::Handle fd)
 {
   char sink[64];
-  while (::read(fd, sink, sizeof(sink)) > 0)
+  while (net::wake_read(fd, sink, sizeof(sink)) > 0)
   {
   }
 }
@@ -110,35 +101,34 @@ bool parse_port(const std::string &text, uint16_t &port)
 
 Network::Network(std::string _type, uint32_t _fc, uint32_t _fs,
   std::string _path, bool *_saveIq, std::string _host, uint16_t _port,
-  iqstream::Hello settings, bool _verbose)
+  iqstream::Hello settings, bool _listen, bool _verbose)
   : Source(_type, _fc, _fs, _path, _saveIq), host(std::move(_host)),
-    port(_port), verbose(_verbose), tuning(settings), reportedFc(_fc),
+    port(_port), listening(_listen), verbose(_verbose), tuning(settings), reportedFc(_fc),
     readBuffer(kReadChunk)
 {
   tuning.fs = _fs;
   tuning.fc = _fc;
-  if (::pipe(wakePipe) != 0)
+  const int error = net::open_wake(wakePipe);
+  if (error != 0)
   {
     throw std::runtime_error(std::string("Network: cannot create a pipe: ")
-      + std::strerror(errno));
+      + net::error_text(error));
   }
-  set_flags(wakePipe[0]);
-  set_flags(wakePipe[1]);
 }
 
 Network::~Network()
 {
-  for (const int fd : wakePipe)
+  for (const net::Handle fd : wakePipe)
   {
-    if (fd >= 0)
-      ::close(fd);
+    if (fd != net::kInvalid)
+      net::close_socket(fd);
   }
 }
 
 void Network::start()
 {
-  log_info("Capture from the IQ stream server at " + host + ":"
-    + std::to_string(port));
+  log_info((listening ? "Capture from the IQ stream server that connects to "
+      : "Capture from the IQ stream server at ") + host + ":" + std::to_string(port));
 }
 
 void Network::stop()
@@ -149,12 +139,8 @@ void Network::stop()
 
 void Network::wake()
 {
-  if (wakePipe[1] >= 0)
-  {
-    const char byte = 1;
-    const ssize_t written = ::write(wakePipe[1], &byte, 1);
-    (void)written;
-  }
+  if (wakePipe[1] != net::kInvalid)
+    net::wake(wakePipe[1]);
 }
 
 void Network::process(IqData *buffer1, IqData *buffer2)
@@ -163,21 +149,28 @@ void Network::process(IqData *buffer1, IqData *buffer2)
   while (!stopRequested.load())
   {
     if (verbose)
-      log_info("Connecting to " + host + ":" + std::to_string(port));
+      log_info((listening ? "Waiting on " : "Connecting to ") + host + ":" + std::to_string(port));
     std::string error;
-    const int fd = connect_socket(error);
+    const net::Handle fd = listening ? accept_socket(error) : connect_socket(error);
     bool streamed = false;
-    if (fd >= 0)
+    if (fd != net::kInvalid)
       streamed = run_connection(fd, buffer1, buffer2);
     else if (!stopRequested.load())
-      note_failure("Cannot connect to " + host + ":" + std::to_string(port) + ": " + error);
+      note_failure(listening ? error
+        : "Cannot connect to " + host + ":" + std::to_string(port) + ": " + error);
     if (stopRequested.load())
       break;
+    // The end that connects sets the pace of the retries.
+    if (listening && fd != net::kInvalid)
+      continue;
     if (streamed)
       delay = kFirstRetry;
     wait(delay);
     delay = std::min(delay * 2, kMaxRetry);
   }
+  if (listenFd != net::kInvalid)
+    net::close_socket(listenFd);
+  listenFd = net::kInvalid;
 }
 
 void Network::wait(milliseconds delay)
@@ -189,36 +182,32 @@ void Network::wait(milliseconds delay)
     if (left.count() <= 0)
       return;
     pollfd p{wakePipe[0], POLLIN, 0};
-    ::poll(&p, 1, static_cast<int>(left.count()));
+    net::poll(&p, 1, static_cast<int>(left.count()));
     drain_pipe(wakePipe[0]);
   }
 }
 
-int Network::connect_socket(std::string &error)
+net::Handle Network::connect_socket(std::string &error)
 {
   // Non-blocking connect, so stop() can end the wait for a slow peer.
-  auto finish = [this](int fd) -> int {
+  auto finish = [this](net::Handle fd) -> int {
     const Clock::time_point deadline = Clock::now() + milliseconds(kConnectTimeoutMs);
     for (;;)
     {
       if (stopRequested.load())
-        return ECANCELED;
+        return net::canceled_error();
       const auto left = std::chrono::duration_cast<milliseconds>(deadline - Clock::now());
       if (left.count() <= 0)
-        return ETIMEDOUT;
+        return net::timed_out_error();
       pollfd fds[2] = {{fd, POLLOUT, 0}, {wakePipe[0], POLLIN, 0}};
-      if (::poll(fds, 2, static_cast<int>(left.count())) < 0 && errno != EINTR)
-        return errno;
+      if (net::poll(fds, 2, static_cast<int>(left.count())) < 0
+          && !net::interrupted(net::last_error()))
+        return net::last_error();
       if (fds[1].revents & POLLIN)
         drain_pipe(wakePipe[0]);
+      // Windows reports a refused connect as POLLERR or POLLHUP, not POLLOUT.
       if (fds[0].revents & (POLLOUT | POLLERR | POLLHUP))
-      {
-        int status = 0;
-        socklen_t length = sizeof(status);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &status, &length) != 0)
-          return errno;
-        return status;
-      }
+        return net::connect_result(fd);
     }
   };
 
@@ -231,41 +220,73 @@ int Network::connect_socket(std::string &error)
   const int rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
   if (rc != 0)
   {
-    error = std::string("cannot resolve the host: ") + ::gai_strerror(rc);
-    return -1;
+    error = std::string("cannot resolve the host: ") + net::resolve_error_text(rc);
+    return net::kInvalid;
   }
-  int connected = -1;
+  net::Handle connected = net::kInvalid;
   error = "no address";
-  for (addrinfo *ai = result; ai != nullptr && connected < 0 && !stopRequested.load();
+  for (addrinfo *ai = result; ai != nullptr && connected == net::kInvalid && !stopRequested.load();
        ai = ai->ai_next)
   {
-    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0)
+    const net::Handle fd = net::open_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd == net::kInvalid)
     {
-      error = std::strerror(errno);
+      error = net::error_text(net::last_error());
       continue;
     }
-    set_socket_flags(fd);
+    net::set_socket_flags(fd);
     int status = 0;
     if (::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0)
     {
-      status = errno;
-      if (status == EINPROGRESS || status == EINTR)
+      status = net::last_error();
+      if (net::connect_pending(status))
         status = finish(fd);
     }
     if (status == 0)
       connected = fd;
     else
     {
-      error = std::strerror(status);
-      ::close(fd);
+      error = net::error_text(status);
+      net::close_socket(fd);
     }
   }
   ::freeaddrinfo(result);
   return connected;
 }
 
-bool Network::run_connection(int fd, IqData *buffer1, IqData *buffer2)
+net::Handle Network::accept_socket(std::string &error)
+{
+  if (listenFd == net::kInvalid)
+    listenFd = net::listen_on(host, port, error);
+  while (listenFd != net::kInvalid && !stopRequested.load())
+  {
+    pollfd fds[2] = {{listenFd, POLLIN, 0}, {wakePipe[0], POLLIN, 0}};
+    const int ready = net::poll(fds, 2, kPollTimeoutMs);
+    if (ready > 0 && (fds[1].revents & POLLIN))
+      drain_pipe(wakePipe[0]);
+    if (ready == 0 || (ready > 0 && fds[0].revents == 0))
+      continue;
+    if (ready > 0)
+    {
+      const net::Handle fd = ::accept(listenFd, nullptr, nullptr);
+      if (fd != net::kInvalid)
+      {
+        net::set_socket_flags(fd);
+        return fd;
+      }
+    }
+    const int failure = net::last_error();
+    if (net::would_block(failure) || net::interrupted(failure) || net::accept_aborted(failure))
+      continue;
+    error = "waiting for the server on " + host + ":" + std::to_string(port) + " failed: "
+      + net::error_text(failure);
+    net::close_socket(listenFd);
+    listenFd = net::kInvalid;
+  }
+  return net::kInvalid;
+}
+
+bool Network::run_connection(net::Handle fd, IqData *buffer1, IqData *buffer2)
 {
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -297,10 +318,10 @@ bool Network::run_connection(int fd, IqData *buffer1, IqData *buffer2)
     pollfd fds[2] = {{fd, POLLIN, 0}, {wakePipe[0], POLLIN, 0}};
     if (sendOffset < sendBuffer.size())
       fds[0].events |= POLLOUT;
-    const int ready = ::poll(fds, 2, kPollTimeoutMs);
-    if (ready < 0 && errno != EINTR)
+    const int ready = net::poll(fds, 2, kPollTimeoutMs);
+    if (ready < 0 && !net::interrupted(net::last_error()))
     {
-      error = std::string("poll failed: ") + std::strerror(errno);
+      error = std::string("poll failed: ") + net::error_text(net::last_error());
       break;
     }
     if (ready > 0 && (fds[1].revents & POLLIN))
@@ -310,7 +331,7 @@ bool Network::run_connection(int fd, IqData *buffer1, IqData *buffer2)
     {
       for (int reads = 0; reads < kReadsPerPoll && error.empty() && !stopRequested.load(); reads++)
       {
-        const ssize_t n = ::recv(fd, readBuffer.data(), readBuffer.size(), 0);
+        const ptrdiff_t n = net::recv_some(fd, readBuffer.data(), readBuffer.size());
         if (n == 0)
         {
           error = "the server closed the connection";
@@ -318,10 +339,11 @@ bool Network::run_connection(int fd, IqData *buffer1, IqData *buffer2)
         }
         if (n < 0)
         {
-          if (errno == EINTR)
+          const int failure = net::last_error();
+          if (net::interrupted(failure))
             continue;
-          if (errno != EAGAIN && errno != EWOULDBLOCK)
-            error = std::string("receive failed: ") + std::strerror(errno);
+          if (!net::would_block(failure))
+            error = std::string("receive failed: ") + net::error_text(failure);
           break;
         }
         lastData = Clock::now();
@@ -358,7 +380,7 @@ bool Network::run_connection(int fd, IqData *buffer1, IqData *buffer2)
       error = "no data from the server for 10 s";
   }
 
-  ::close(fd);
+  net::close_socket(fd);
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (streaming)
@@ -447,19 +469,20 @@ bool Network::handle_data(IqData *buffer1, IqData *buffer2, std::string &error)
   return true;
 }
 
-bool Network::flush(int fd, std::string &error)
+bool Network::flush(net::Handle fd, std::string &error)
 {
   while (sendOffset < sendBuffer.size())
   {
-    const ssize_t n = ::send(fd, sendBuffer.data() + sendOffset,
-      sendBuffer.size() - sendOffset, kSendFlags);
+    const ptrdiff_t n = net::send_some(fd, sendBuffer.data() + sendOffset,
+      sendBuffer.size() - sendOffset);
     if (n < 0)
     {
-      if (errno == EINTR)
+      const int failure = net::last_error();
+      if (net::interrupted(failure))
         continue;
-      if (errno == EAGAIN || errno == EWOULDBLOCK)
+      if (net::would_block(failure))
         return true;
-      error = std::string("send failed: ") + std::strerror(errno);
+      error = std::string("send failed: ") + net::error_text(failure);
       return false;
     }
     sendOffset += static_cast<size_t>(n);
@@ -636,4 +659,17 @@ void resolve_capture_address(const std::string &configHost, long configPort,
       << ": not a port number (1-65535)" << std::endl;
   }
   port = kDefaultPort;
+}
+
+bool resolve_capture_listen(bool configListen)
+{
+  const char *value = env_value("BLAH2_CAPTURE_LISTEN");
+  if (value == nullptr)
+    return configListen;
+  const std::string text = value;
+  if (text == "true" || text == "false")
+    return text == "true";
+  std::cerr << "[Network] Ignoring BLAH2_CAPTURE_LISTEN=\"" << text
+    << "\": not true or false" << std::endl;
+  return configListen;
 }

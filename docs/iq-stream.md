@@ -13,8 +13,29 @@ synthetic stand-in serves generated IQ the same way for tests.
 | Tests | `test/unit/capture/TestIqStream.cpp` |
 
 The server listens (default `127.0.0.1:30120`), blah2 is the client and
-reconnects. blah2 owns the tuner settings and sends them in HELLO, so the
-server needs no config of its own.
+reconnects. The connection can also be made the other way round, see
+[Who connects](#who-connects). blah2 owns the tuner settings and sends them in
+HELLO, so the server needs no config of its own.
+
+## Who connects
+
+Normally blah2 connects to the server. With `BLAH2_CAPTURE_LISTEN=true` (or
+`listen: true` in `capture.device`) blah2 listens on `BLAH2_CAPTURE_HOST` and
+`BLAH2_CAPTURE_PORT` instead, and the server connects to it, started with
+`--connect <address:port>`. Only the TCP connection turns round: blah2 is still
+the client, sends HELLO first, and the messages are the same.
+
+Docker Desktop on Windows needs this. A connection that a container opens to
+Windows goes through
+[Docker Desktop's own TCP/IP stack](https://www.docker.com/blog/how-docker-desktop-networking-works-under-the-hood/)
+and takes far more CPU than one that Windows opens to a container. Measured
+with Docker Desktop 4.103 on a 2-core Windows machine, at 2 MHz (16 MB/s) with
+blah2 processing the stream: 53% of the samples arrived when blah2 connected,
+all of them when the other end did.
+
+The server tries again every second while nobody listens, and after a stream
+ends. While the device cannot be opened, or fails within 5 s of it, the wait
+grows to 5 s.
 
 ## Messages, version 1
 
@@ -128,7 +149,7 @@ costs nothing. A frame is at most 2 MiB plus 64 bytes.
   running and retries on the next HELLO.
 - One client at a time. A second client gets ERROR `busy` and is closed; the
   first keeps streaming.
-- The client sends HELLO within 5 s of connecting, else it is closed. HELLO
+- The client sends HELLO within 5 s of the connection, else it is closed. HELLO
   runs the readiness check and opens the device with exactly its settings. On
   failure: ERROR with the code and detail, close, and the state becomes that
   code's name (`bad-settings`: state `waiting`, detail `bad-settings: ...`).
@@ -176,15 +197,24 @@ streaming. Logs go to stderr.
 | Key | Meaning |
 | --- | --- |
 | `state` | `waiting`, `streaming`, `api-missing`, `api-error`, `no-device`, `device-error`, `stopped` |
-| `detail` | Why, for a failure state; empty otherwise |
+| `detail` | Why, for a failure state, or for `waiting` with `--connect` once nobody has answered for 30 s; empty otherwise |
 | `source` | `rspduo` or `synthetic` |
 | `fs`, `fc` | The device's values while it is open, else 0 |
-| `client` | A client is connected |
+| `client` | A client is connected; for a server that connects, one that has sent its HELLO |
 | `samples` | Samples per channel sent since the process started |
 | `gaps` | Losses since the process started: send-queue drops (the client sees a `seq` jump) and capture-buffer overruns (logged; `seq` cannot show them) |
 
 SIGTERM or SIGINT stops the device, closes the client, prints state `stopped`,
-and the process exits 0 within 2 s.
+and the process exits 0 within 2 s. On Windows the console control events do
+the same: Ctrl+C, Ctrl+Break, console close, logoff and shutdown (for the last
+three the process waits up to 4 s for the device to be released, as Windows
+then ends it).
+
+`--stop-on-stdin-eof` (every OS, off by default) stops the same way when stdin
+reaches end of file or fails to read. It is for a parent without a console:
+it keeps the child's stdin pipe open and closes it to stop the child, which
+also stops when the parent dies. stdin must be a pipe the parent holds open:
+with `/dev/null` (`NUL`) or no stdin at all, the process stops at once.
 
 ## Versioning
 

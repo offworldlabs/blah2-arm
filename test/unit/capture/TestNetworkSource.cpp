@@ -1,8 +1,9 @@
 // The Network capture source against a real IQ stream server on loopback: the
 // samples a server streams reach the capture buffers exactly and in order, a
 // server running at another sample rate is dropped before any of its samples
-// get through, a client whose server restarts reconnects by itself, and
-// BLAH2_CAPTURE_TYPE picks the source only when it is set and non-empty.
+// get through, a client whose server restarts reconnects by itself, a server
+// that connects to a listening client finds it whenever it starts, and
+// BLAH2_CAPTURE_TYPE and BLAH2_CAPTURE_LISTEN override the config only when set.
 #include "capture/network/IqDevice.h"
 #include "capture/network/IqStreamServer.h"
 #include "capture/network/Network.h"
@@ -136,7 +137,8 @@ private:
   std::string text;
 };
 
-// A server on 127.0.0.1, serving until it goes out of scope.
+// A server on 127.0.0.1, serving until it goes out of scope. With connects, it
+// connects to a client listening on the port.
 struct Server
 {
   RampDevice device;
@@ -146,10 +148,14 @@ struct Server
   std::thread thread;
   bool listening = false;
 
-  Server(uint32_t rate, uint16_t port) : device(rate), server(device, "127.0.0.1", port, status)
+  Server(uint32_t rate, uint16_t port, bool connects = false)
+    : device(rate), server(device, "127.0.0.1", port, status)
   {
     // The port of a server that just stopped may take a moment to free.
-    listening = wait_until([&] { std::string error; return server.listen(error); });
+    listening = wait_until([&] {
+      std::string error;
+      return connects ? server.connect(error) : server.listen(error);
+    });
     if (listening) thread = std::thread([this] { server.run(); });
   }
   ~Server()
@@ -168,8 +174,8 @@ struct Client
   Network network;
   std::thread thread;
 
-  explicit Client(uint16_t port)
-    : network("Network", kFc, kFs, "", &saveIq, "127.0.0.1", port, Hello{}),
+  explicit Client(uint16_t port, bool listens = false)
+    : network("Network", kFc, kFs, "", &saveIq, "127.0.0.1", port, Hello{}, listens),
       thread([this] { network.process(&a, &b); })
   {
   }
@@ -193,6 +199,13 @@ int main()
       setenv("BLAH2_CAPTURE_TYPE", "", 1);
       require(resolve_capture_type("RspDuo") == "RspDuo", "an empty env overrode the config type");
       unsetenv("BLAH2_CAPTURE_TYPE");
+      require(!resolve_capture_listen(false) && resolve_capture_listen(true),
+        "unset env did not keep the config's listen");
+      setenv("BLAH2_CAPTURE_LISTEN", "true", 1);
+      require(resolve_capture_listen(false), "BLAH2_CAPTURE_LISTEN=true did not override the config");
+      setenv("BLAH2_CAPTURE_LISTEN", "", 1);
+      require(!resolve_capture_listen(false), "an empty env overrode the config's listen");
+      unsetenv("BLAH2_CAPTURE_LISTEN");
       std::printf("PASS capture type comes from a non-empty BLAH2_CAPTURE_TYPE, else the config\n");
     }
 
@@ -253,6 +266,27 @@ int main()
       require(relistened, "the second server could not listen on the same port");
       require(resumed, "the client did not reconnect to the restarted server");
       std::printf("PASS the client reconnects by itself when its server restarts\n");
+    }
+
+    {
+      std::string error;
+      const net::Handle spare = net::listen_on("127.0.0.1", 0, error);
+      const uint16_t port = net::local_port(spare);
+      net::close_socket(spare);
+      // Nobody listens yet when the server starts connecting.
+      Server server(kFs, port, true);
+      require(server.listening, "the server did not start connecting");
+      for (const char *which : {"first", "restarted"})
+      {
+        Client client(port, true);
+        const bool arrived = wait_until([&] { return client.network.samples_received() >= kRampSamples; });
+        client.finish();
+        require(arrived, std::string("the server did not find the ") + which + " listening client");
+        require(client.a[0] == Complex(0, 1000) && client.a[2999] == Complex(2999, 3999)
+          && client.b[2999] == Complex(-2999, -3999) && client.network.gaps() == 0,
+          std::string("samples at the ") + which + " listening client");
+      }
+      std::printf("PASS a server that connects finds its client when it starts and restarts\n");
     }
 
     std::printf("All Network source checks passed\n");

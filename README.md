@@ -59,7 +59,7 @@ With `capture.device.type: "Network"`, blah2 takes its IQ over TCP from an IQ st
 
 A Pi sets none of these and keeps capturing from the RSPduo. `wait-for-rspduo.sh` returns at once when `BLAH2_CAPTURE_TYPE=Network`.
 
-On macOS, where a container cannot reach USB, blah2 runs in Docker Desktop with host networking and connects to the Mac's `127.0.0.1:30120`: either the RSPduo bridge in [bridge/macos](bridge/macos) or the synthetic stand-in in [tools/iq-standin](tools/iq-standin).
+On macOS, where a container cannot reach USB, blah2 runs in Docker Desktop with host networking and connects to the Mac's `127.0.0.1:30120`: either the RSPduo bridge in [bridge](bridge) or the synthetic stand-in in [tools/iq-standin](tools/iq-standin). The bridge also builds for Windows x64; see [bridge/README.md](bridge/README.md).
 
 ## Usage
 

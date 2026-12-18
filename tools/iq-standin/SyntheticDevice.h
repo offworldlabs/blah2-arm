@@ -9,6 +9,10 @@
 /// More than 1 s behind (a stalled process, a sleeping machine), it resumes
 /// from now instead of bursting the backlog into the server's 1 s buffers.
 ///
+/// With repeatSecond, run() works out the first second once and plays it over
+/// and over, for about the CPU a radio takes. A whole-Hz Doppler carries on
+/// across the seam; the target is missing for its delay once a second.
+///
 /// Every open() restarts the scene from the seed, so each session streams
 /// the same samples. Gains and LNA state are accepted and ignored; a retune
 /// only changes the fc reported.
@@ -32,7 +36,8 @@ public:
 
   /// @brief Constructor.
   /// @param settings The scene every session streams.
-  explicit SyntheticDevice(const SceneSettings &settings);
+  /// @param repeatSecond Repeat its first second.
+  explicit SyntheticDevice(const SceneSettings &settings, bool repeatSecond = false);
 
   const char *source() const override { return "synthetic"; }
 
@@ -58,6 +63,7 @@ public:
 
 private:
   SceneSettings settings;
+  bool repeatSecond;
   std::unique_ptr<SyntheticScene> scene;
   std::atomic<uint32_t> rate{0};
   std::atomic<uint32_t> frequency{0};
