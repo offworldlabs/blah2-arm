@@ -34,7 +34,8 @@ blah2 processing the stream: 53% of the samples arrived when blah2 connected,
 all of them when the other end did.
 
 The server tries again every second while nobody listens, and after a stream
-ends. While the device cannot be opened, the wait grows to 5 s.
+ends. While the device cannot be opened, or fails within 5 s of it, the wait
+grows to 5 s.
 
 ## Messages, version 1
 
@@ -196,7 +197,7 @@ streaming. Logs go to stderr.
 | Key | Meaning |
 | --- | --- |
 | `state` | `waiting`, `streaming`, `api-missing`, `api-error`, `no-device`, `device-error`, `stopped` |
-| `detail` | Why, for a failure state; empty otherwise |
+| `detail` | Why, for a failure state, or for `waiting` with `--connect` once nobody has answered for 30 s; empty otherwise |
 | `source` | `rspduo` or `synthetic` |
 | `fs`, `fc` | The device's values while it is open, else 0 |
 | `client` | A client is connected; for a server that connects, one that has sent its HELLO |

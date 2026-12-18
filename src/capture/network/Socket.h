@@ -104,6 +104,10 @@ Handle listen_on(const std::string &host, uint16_t port, std::string &error);
 /// @brief The local port of a bound socket, 0 if unknown.
 uint16_t local_port(Handle socket);
 
+/// @brief True if address is a numeric IPv4 or IPv6 address.
+/// @param error Set to the reason if not.
+bool numeric_address(const std::string &address, std::string &error);
+
 /// @brief Begin a non-blocking connect to a numeric address; host names are
 /// refused. Once poll() reports the socket writable or failed,
 /// connect_result() has the outcome.

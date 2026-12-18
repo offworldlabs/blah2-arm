@@ -2,7 +2,8 @@
 // that pushes a known ramp on both channels, blah2's Network source reads it
 // over loopback TCP, and every sample arrives once, in order, on its own
 // channel, with no seq gap, from a device opened with exactly the HELLO. Once
-// with the source connecting to the server, once the other way round.
+// with the source connecting to the server, once the other way round. And a
+// server that connects waits longer each time its device fails at once.
 #include "capture/network/IqDevice.h"
 #include "capture/network/IqStreamServer.h"
 #include "capture/network/Network.h"
@@ -32,6 +33,9 @@ static constexpr uint32_t kSamples = 4096;
 class FakeDevice : public IqDevice
 {
 public:
+  /// @param _failing run() fails at once instead of streaming.
+  explicit FakeDevice(bool _failing = false) : failing(_failing) {}
+
   const char *source() const override { return "synthetic"; }
 
   uint32_t open(const Hello &settings, std::string &) override
@@ -41,11 +45,14 @@ public:
     runningFs = settings.fs;
     runningFc = settings.fc;
     stopped = false;
+    opens++;
     return 0;
   }
 
   uint32_t run(IqData *buffer1, IqData *buffer2, std::string &) override
   {
+    if (failing)
+      return kErrorDeviceError;
     for (uint32_t k = 0; k < kSamples; k++)
     {
       buffer1->lock();
@@ -66,6 +73,8 @@ public:
   uint32_t fc() const override { return runningFc; }
   DeviceStatus status() override { return {}; }
 
+  std::atomic<int> opens{0};
+
   Hello seen()
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -73,6 +82,7 @@ public:
   }
 
 private:
+  const bool failing;
   std::mutex mutex;
   Hello hello;
   std::atomic<uint32_t> runningFs{0};
@@ -80,18 +90,21 @@ private:
   std::atomic<bool> stopped{false};
 };
 
+static uint16_t spare_port()
+{
+  std::string error;
+  const net::Handle spare = net::listen_on("127.0.0.1", 0, error);
+  const uint16_t port = net::local_port(spare);
+  net::close_socket(spare);
+  return port;
+}
+
 static void stream(bool serverConnects)
 {
   FakeDevice device;
   std::ostringstream statusLines;
   std::string error;
-  uint16_t port = 0;
-  if (serverConnects)
-  {
-    const net::Handle spare = net::listen_on("127.0.0.1", 0, error);
-    port = net::local_port(spare);
-    net::close_socket(spare);
-  }
+  const uint16_t port = serverConnects ? spare_port() : 0;
   IqStreamServer server(device, "127.0.0.1", port, statusLines);
   require(serverConnects ? server.connect(error) : server.listen(error), "start: " + error);
   std::thread serverThread([&server] { server.run(); });
@@ -143,12 +156,37 @@ static void stream(bool serverConnects)
   }
 }
 
+// The waits after the failures are 1 s, 2 s and 4 s: three opens in 5 s.
+static void failing_device()
+{
+  FakeDevice device(true);
+  std::ostringstream statusLines;
+  std::string error;
+  const uint16_t port = spare_port();
+  IqStreamServer server(device, "127.0.0.1", port, statusLines);
+  require(server.connect(error), "connect: " + error);
+  bool saveIq = false;
+  Network network("Network", 204640000, 2000000, "", &saveIq, "127.0.0.1", port, Hello{}, true);
+  IqData buffer1(1);
+  IqData buffer2(1);
+  std::thread clientThread([&] { network.process(&buffer1, &buffer2); });
+  std::thread serverThread([&server] { server.run(); });
+  std::this_thread::sleep_for(std::chrono::seconds(5));
+  network.stop();
+  clientThread.join();
+  server.request_stop();
+  serverThread.join();
+  require(device.opens >= 2 && device.opens <= 3,
+    "device opens in 5 s: " + std::to_string(device.opens) + ", expected 3");
+}
+
 int main()
 {
   try
   {
     stream(false);
     stream(true);
+    failing_device();
   }
   catch (const std::exception &e)
   {

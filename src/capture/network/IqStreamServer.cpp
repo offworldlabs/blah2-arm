@@ -50,7 +50,13 @@ constexpr seconds kPeakWindow{1};
 constexpr seconds kDialTimeout{3};
 constexpr seconds kFirstRedial{1};
 constexpr seconds kMaxRedial{5};
+// A stream whose device failed sooner than this counts as one that could not
+// be opened.
+constexpr seconds kShortStream{5};
 constexpr seconds kUnreachableLogInterval{60};
+// The status names an address that has not answered for this long; a client
+// that is still starting is no news.
+constexpr seconds kUnreachableNotice{30};
 constexpr int kPollTimeoutMs = 100;
 constexpr int kErrorSendTimeoutMs = 500;
 constexpr size_t kMaxLingering = 8;
@@ -265,11 +271,8 @@ bool IqStreamServer::connect(std::string &error)
     error = "cannot connect to port 0";
     return false;
   }
-  // The first attempt; it also refuses anything but a numeric address.
-  dialFd = net::begin_connect(host, addressPort, error);
-  if (dialFd == net::kInvalid)
+  if (!net::numeric_address(host, error))
     return false;
-  dialStarted = Clock::now();
   dialing = true;
   return true;
 }
@@ -443,13 +446,23 @@ void IqStreamServer::dial(int revents)
 void IqStreamServer::note_unreachable(const std::string &why)
 {
   const Clock::time_point now = Clock::now();
+  const std::string text = "no client at " + host + ":" + std::to_string(addressPort) + ": " + why;
   nextDial = now + kFirstRedial;
+  if (!unreachable)
+    unreachableSince = now;
+  else if (state == "waiting" && now - unreachableSince >= kUnreachableNotice)
+    detail = text;
   if (unreachable && now - unreachableLogged < kUnreachableLogInterval)
     return;
-  log_line("no client at " + host + ":" + std::to_string(addressPort) + ": " + why
-    + (unreachable ? "; still trying" : "; trying every second"));
+  log_line(text + (unreachable ? "; still trying" : "; trying every second"));
   unreachable = true;
   unreachableLogged = now;
+}
+
+void IqStreamServer::redial_after_failure()
+{
+  nextDial = Clock::now() + redialDelay;
+  redialDelay = std::min(redialDelay * 2, kMaxRedial);
 }
 
 void IqStreamServer::accept_clients()
@@ -611,12 +624,11 @@ void IqStreamServer::open_device(const Hello &hello)
     encode_error(bytes, {code, why});
     send_bounded(clientFd, bytes.data(), bytes.size(), kErrorSendTimeoutMs);
     close_client(true);
-    nextDial = Clock::now() + redialDelay;
-    redialDelay = std::min(redialDelay * 2, kMaxRedial);
+    redial_after_failure();
     enter_error_state(code, why);
     return;
   }
-  redialDelay = kFirstRedial;
+  streamingSince = Clock::now();
 
   const uint32_t samples = std::clamp(device.fs(), kMinBufferSamples, kMaxBufferSamples);
   buffer1 = std::make_unique<IqData>(samples);
@@ -700,7 +712,6 @@ void IqStreamServer::end_session(const std::string &why)
     return;
   }
   log_line("session ended: " + why);
-  nextDial = Clock::now() + kFirstRedial;
   uint32_t code = 0;
   std::string reason;
   if (streaming)
@@ -732,6 +743,13 @@ void IqStreamServer::end_session(const std::string &why)
       send_bounded(clientFd, tail.data(), tail.size(), kErrorSendTimeoutMs);
     }
     close_client(code != 0);
+  }
+  if (code != 0 && Clock::now() - streamingSince < kShortStream)
+    redial_after_failure();
+  else
+  {
+    redialDelay = kFirstRedial;
+    nextDial = Clock::now() + kFirstRedial;
   }
   if (code != 0)
     enter_error_state(code, reason);

@@ -66,7 +66,8 @@ public:
 
   /// @brief Instead of listen(): run() connects to a client that listens on
   /// the address, and again whenever the connection ends. Every second while
-  /// nobody answers there; 1 s rising to 5 s while the device cannot be opened.
+  /// nobody answers there; 1 s rising to 5 s while the device cannot be opened
+  /// or fails within 5 s of it.
   /// @param error Set to the reason on failure: not a numeric address, or
   /// port 0. An address nobody listens on is no failure.
   /// @return True if run() may be called.
@@ -109,6 +110,7 @@ private:
   void accept_clients();
   void dial(int revents);
   void note_unreachable(const std::string &why);
+  void redial_after_failure();
   void reject_busy(net::Handle fd);
   void read_client();
   void handle(const Message &message);
@@ -141,11 +143,13 @@ private:
   std::chrono::steady_clock::time_point nextDial;
   std::chrono::seconds redialDelay{1};
   bool unreachable = false;
+  std::chrono::steady_clock::time_point unreachableSince;
   std::chrono::steady_clock::time_point unreachableLogged;
 
   // Session, on the run() thread.
   net::Handle clientFd = net::kInvalid;
   bool streaming = false;
+  std::chrono::steady_clock::time_point streamingSince;
   std::chrono::steady_clock::time_point acceptedAt;
   Decoder decoder;
   Message message;

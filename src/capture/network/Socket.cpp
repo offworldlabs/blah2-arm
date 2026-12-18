@@ -512,6 +512,15 @@ uint16_t local_port(Handle socket)
   return 0;
 }
 
+bool numeric_address(const std::string &address, std::string &error)
+{
+  addrinfo *target = resolve(address, 1, AI_NUMERICHOST, error);
+  if (target == nullptr)
+    return false;
+  ::freeaddrinfo(target);
+  return true;
+}
+
 Handle begin_connect(const std::string &address, uint16_t port, std::string &error)
 {
   addrinfo *target = resolve(address, port, AI_NUMERICHOST, error);

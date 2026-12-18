@@ -13,6 +13,11 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
+/// @brief Longest sleep before the clock is read again. Whole milliseconds:
+/// on Windows libc++ cuts a timed wait down to them, so waiting until the
+/// next block, under 1 ms away, would not sleep at all and keep a core busy.
+constexpr std::chrono::milliseconds kSleep{4};
+
 /// @brief Late by more than this, the device says once that it cannot keep up.
 constexpr std::chrono::milliseconds kLateLog{100};
 
@@ -91,8 +96,7 @@ uint32_t SyntheticDevice::run(IqData *buffer1, IqData *buffer2, std::string &det
 {
   (void)detail;
   const uint32_t fs = rate.load();
-  // About 1 ms a block, well under the server's 5 ms drain interval, so
-  // frames go out evenly and arrival jitter stays low.
+  // About 1 ms a block; those that came due during a sleep follow at once.
   const uint32_t block = std::max<uint32_t>(1, fs / 1000);
   std::vector<std::complex<double>> reference(block);
   std::vector<std::complex<double>> surveillance(block);
@@ -134,7 +138,9 @@ uint32_t SyntheticDevice::run(IqData *buffer1, IqData *buffer2, std::string &det
     const Clock::time_point due = start + duration_of(generated, fs);
     {
       std::unique_lock<std::mutex> lock(stopMutex);
-      if (stopSignal.wait_until(lock, due, [this]() { return stopping; }))
+      while (!stopping && Clock::now() < due)
+        stopSignal.wait_for(lock, kSleep);
+      if (stopping)
         return 0;
     }
     const Clock::duration late = Clock::now() - due;
