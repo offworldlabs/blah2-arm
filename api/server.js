@@ -371,40 +371,64 @@ listenIngest(server_map, config.network.ports.map);
 // tcp listener detection
 let processingDetection = false;
 const server_detection = net.createServer((socket)=>{
-  socket.on("data", async (msg)=>{
-      const s = msg.toString();
-      data_detection += s;
-      if (s.charCodeAt(s.length - 1) === 125 && !processingDetection)
-      {
-        processingDetection = true;
-        try {
-          const det = JSON.parse(data_detection);
-          if (adsbTruthAvailable()) {
-            // Compared where each aircraft was at the detection's time, not
-            // where it was last reported; see aircraftAtTimestamp().
-            const aircraft = aircraftAtTimestamp(await getCachedAircraft(),
-              typeof det.timestamp === 'number' ? det.timestamp / 1000 : undefined);
-            det.adsb = matchDetections(det.delay, det.doppler, aircraft,
-              config.location.rx, config.location.tx, config.capture.fc,
-              config.truth.adsb.delay_tolerance || 2.0,
-              config.truth.adsb.doppler_tolerance || 5.0);
-          }
-          detection = JSON.stringify(det);
-          // Forward to external tracker if enabled
-          forwardToTracker(detection);
-        } catch (e) {
-          console.error('Detection processing error:', e.message);
-          detection = data_detection;
-        } finally {
-          data_detection = '';
-          processingDetection = false;
-        }
-      }
+  socket.on("data", (msg)=>{
+      data_detection += msg.toString();
+      drainDetections();
   });
   socket.on("close",()=>{
       console.log("Connection closed.");
   })
 });
+
+// Frames are handled one at a time, in arrival order. Each is taken out of the
+// buffer before the ADS-B lookup is awaited, so bytes arriving during the await
+// stay queued for the next pass instead of being cleared along with it.
+async function drainDetections() {
+  if (processingDetection) return;
+  processingDetection = true;
+  try {
+    while (data_detection.length > 0
+           && data_detection.charCodeAt(data_detection.length - 1) === 125) {
+      const raw = data_detection;
+      data_detection = '';
+      for (const frame of splitDetectionFrames(raw)) {
+        await processDetection(frame);
+      }
+    }
+  } finally {
+    processingDetection = false;
+  }
+}
+
+// Frames queued during an await arrive back to back. blah2's detection JSON is
+// one flat object (no nested objects, no strings), so "}{" only occurs between
+// frames.
+function splitDetectionFrames(raw) {
+  return raw.split('}{').map((part, i, parts) =>
+    (i > 0 ? '{' : '') + part + (i < parts.length - 1 ? '}' : ''));
+}
+
+async function processDetection(frame) {
+  try {
+    const det = JSON.parse(frame);
+    if (adsbTruthAvailable()) {
+      // Compared where each aircraft was at the detection's time, not
+      // where it was last reported; see aircraftAtTimestamp().
+      const aircraft = aircraftAtTimestamp(await getAircraftForDetection(),
+        typeof det.timestamp === 'number' ? det.timestamp / 1000 : undefined);
+      det.adsb = matchDetections(det.delay, det.doppler, aircraft,
+        config.location.rx, config.location.tx, config.capture.fc,
+        config.truth.adsb.delay_tolerance || 2.0,
+        config.truth.adsb.doppler_tolerance || 5.0);
+    }
+    detection = JSON.stringify(det);
+    // Forward to external tracker if enabled
+    forwardToTracker(detection);
+  } catch (e) {
+    console.error('Detection processing error:', e.message);
+    detection = frame;
+  }
+}
 listenIngest(server_detection, config.network.ports.detection);
 
 // tcp listener timestamp
@@ -494,6 +518,34 @@ async function getCachedAircraft() {
   if (now - lastFetchTime > CACHE_INTERVAL) {
     aircraftCache = await fetchADSB();
     lastFetchTime = now;
+  }
+  return aircraftCache;
+}
+
+// The detection path never waits on tar1090: it matches against the latest
+// snapshot (aircraftAtTimestamp projects each aircraft to the detection's time)
+// while one shared refresh runs in the background. Waiting per frame let a slow
+// tar1090 back frames up without bound. Only the first frame, with no snapshot
+// yet, waits.
+let aircraftRefresh = null;
+let haveAircraft = false;
+function refreshAircraft() {
+  if (!aircraftRefresh) {
+    aircraftRefresh = fetchADSB()
+      .then((aircraft) => {
+        aircraftCache = aircraft;
+        lastFetchTime = Date.now();
+        haveAircraft = true;
+      })
+      .finally(() => { aircraftRefresh = null; });
+  }
+  return aircraftRefresh;
+}
+
+async function getAircraftForDetection() {
+  if (Date.now() - lastFetchTime > CACHE_INTERVAL) {
+    const pending = refreshAircraft();
+    if (!haveAircraft) await pending;
   }
   return aircraftCache;
 }
