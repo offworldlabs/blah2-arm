@@ -116,6 +116,11 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
             g_tuneState.fcChanged.store(true);
           }
           g_tuneState.retuning.store(false);
+          // Taken under the locks, before any new sample can arrive, so every
+          // frame pulled before this time predates the retune and every frame
+          // after it is pulled at least one CPI later (docs/iq-cache.md).
+          const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
           buffer2->unlock();
           buffer1->unlock();
 
@@ -124,8 +129,6 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
             lastAppliedRetuneGeneration = generation;
             retuneAttempts = 0;
             fc = newFc;
-            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch()).count();
             g_tuningLog.add_retune(static_cast<uint64_t>(now), generation, newFc,
               newGainA, newGainB, newLnaState);
             std::string ack = std::to_string(generation) + ","

@@ -360,8 +360,9 @@ int main(int argc, char **argv)
         // Latch a live retune against the CPI it applies to rather than
         // acting on it here, so the change lands in capture order. Read under
         // the buffer locks: the retune clears the rings and raises the latch
-        // under them too, so a CPI carries the latch exactly when it is the
-        // first one built from samples taken after the retune.
+        // under them too, so the latch goes to the first CPI built from
+        // samples taken after the retune. If that CPI's clutter filter fails,
+        // the latch is handed on to the next one (below).
         slot->fcChanged = g_tuneState.fcChanged.exchange(false);
         if (slot->fcChanged)
         {
