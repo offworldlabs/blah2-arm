@@ -5,8 +5,9 @@
 // with the source connecting to the server, once the other way round. And a
 // server that connects waits longer each time its device fails at once. Then
 // the RSPduo's own device on a faked SDRplay library: the samples the driver
-// lost are counted and seq jumps by them, and a retune sent while the radio is
-// starting is applied.
+// lost are counted and seq jumps by them, a retune sent while the radio is
+// starting is applied, a retune updates only the tuners that need it, and one
+// that fails part way leaves the bridge reporting what the radio is on.
 #include "RspDuoDevice.h"
 #include "SdrplayLibrary.h"
 #include "capture/network/IqDevice.h"
@@ -24,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace iqstream;
 using Sample = std::complex<double>;
@@ -189,7 +191,7 @@ static void failing_device()
 TuningLog g_tuningLog;
 
 // SDRplay's library, faked: one RSPduo, which streams the blocks a test feeds
-// it and takes 100 ms for each update.
+// it.
 static sdrplay_api_CallbackFnsT callbacks;
 static void *callbackContext;
 static std::atomic<bool> initialised{false};
@@ -197,6 +199,51 @@ static sdrplay_api_DevParamsT devParams;
 static sdrplay_api_RxChannelParamsT channels[2];
 static sdrplay_api_DeviceParamsT deviceParameters{&devParams, &channels[0], &channels[1]};
 static constexpr uint32_t kBlock = 252;
+
+// What the faked radio is on, and how it takes an update, as measured on an
+// RSPduo (API 3.15.1). A frequency copies channel A's gain into rxChannelB, and
+// some (here: across 420 MHz) also set both tuners to it. An update for both
+// tuners gives both channel A's gain.
+struct Tuned
+{
+  double fc;
+  int gain[2], lna[2];
+  bool operator==(const Tuned &) const = default;
+};
+static Tuned tuned;
+static std::string updates;
+static int updateMs = 100;
+static std::atomic<int> failingTuner{0};
+
+static sdrplay_api_ErrT update(HANDLE, sdrplay_api_TunerSelectT tuner,
+  sdrplay_api_ReasonForUpdateT reason, sdrplay_api_ReasonForUpdateExtension1T)
+{
+  if (reason == sdrplay_api_Update_Tuner_Frf)
+  {
+    updates += "F";
+    channels[1].tunerParams.gain = channels[0].tunerParams.gain;
+    const double before = tuned.fc;
+    tuned.fc = channels[0].tunerParams.rfFreq.rfHz;
+    if ((before < 420e6) == (tuned.fc < 420e6))
+      return sdrplay_api_Success;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(updateMs));
+  if (reason == sdrplay_api_Update_Ctrl_Agc)
+    return sdrplay_api_Success;
+  if (reason == sdrplay_api_Update_Tuner_Gr)
+    updates += " AB2"[tuner];
+  if (failingTuner == tuner)
+    return sdrplay_api_Fail;
+  for (int t = 0; t < 2; t++)
+  {
+    const auto &gain = channels[tuner == sdrplay_api_Tuner_Both ? 0 : t].tunerParams.gain;
+    if (tuner & (t + 1))
+      tuned.gain[t] = gain.gRdB, tuned.lna[t] = gain.LNAstate;
+  }
+  sdrplay_api_EventParamsT params{};
+  callbacks.EventCbFn(sdrplay_api_GainChange, tuner, &params, callbackContext);
+  return sdrplay_api_Success;
+}
 
 namespace sdrplay::library
 {
@@ -218,11 +265,10 @@ void *symbol(void *, const char *name)
     return address(+[](HANDLE, sdrplay_api_DeviceParamsT **p) { *p = &deviceParameters; return ok; });
   if (function == "Init")
     return address(+[](HANDLE, sdrplay_api_CallbackFnsT *f, void *context)
-      { callbacks = *f; callbackContext = context; initialised = true; return ok; });
+      { callbacks = *f; callbackContext = context; tuned.fc = channels[0].tunerParams.rfFreq.rfHz;
+        initialised = true; return ok; });
   if (function == "Update")
-    return address(+[](HANDLE, sdrplay_api_TunerSelectT, sdrplay_api_ReasonForUpdateT,
-      sdrplay_api_ReasonForUpdateExtension1T)
-      { std::this_thread::sleep_for(std::chrono::milliseconds(100)); return ok; });
+    return address(update);
   if (function == "Uninit")
     return address(+[](HANDLE) { initialised = false; return ok; });
   if (function == "SelectDevice" || function == "ReleaseDevice")
@@ -263,6 +309,48 @@ static Hello radio_settings()
   settings.gainReductionA = settings.gainReductionB = 40;
   settings.lnaState = 4;
   return settings;
+}
+
+// With AGC off a tuner whose gain is unchanged gets no update, except B after a
+// frequency change that can have put it on A's gain. With AGC on both do. After
+// B's update failed, the next retune gives it.
+static void updates_only_what_changes(bool agc)
+{
+  RspDuoDevice device;
+  std::string detail;
+  Hello settings = radio_settings();
+  settings.bandwidthNumber = agc ? 5 : 0;
+  require(device.probe(detail) == 0 && device.open(settings, detail) == 0, detail);
+  IqData buffer1(kBlock);
+  IqData buffer2(kBlock);
+  std::thread runThread([&] { device.run(&buffer1, &buffer2, detail); });
+  wait_for("start", [&] { return device.ready(); });
+  std::string wrong;
+  const auto retune = [&](uint32_t fc, int a, int b, int lna, const std::string &expected) {
+    updates.clear();
+    if (!device.retune(fc, a, b, lna) || !(tuned == Tuned{double(fc), {a, b}, {lna, lna}})
+        || updates != expected)
+      wrong += " " + std::to_string(fc) + " " + std::to_string(a) + "/" + std::to_string(b)
+        + ": updates " + updates + ", expected " + expected + ";";
+  };
+  retune(100000000, 45, 40, 4, agc ? "AB" : "A");
+  retune(101600000, 45, 40, 4, agc ? "FAB" : "FB");
+  retune(600000000, 45, 40, 4, agc ? "FAB" : "FB");
+  retune(600000000, 45, 40, 5, "AB");
+  const size_t logged = g_tuningLog.entries().size();
+  retune(600000000, 59, 59, 9, agc ? "AB" : "2");
+  const auto log = g_tuningLog.entries();
+  retune(100000000, 59, 59, 9, agc ? "FAB" : "F");
+  failingTuner = sdrplay_api_Tuner_B;
+  if (device.retune(101600000, 45, 50, 5) || device.fc() != tuned.fc)
+    wrong += " after B's gain failed: fc " + std::to_string(device.fc());
+  failingTuner = 0;
+  retune(101600000, 45, 50, 5, agc ? "AB" : "B");
+  device.stop();
+  runThread.join();
+  require(wrong.empty(), (agc ? "AGC on:" : "AGC off:") + wrong);
+  require(log.size() == logged + 2 && log[logged].tuner == 1 && log[logged + 1].tuner == 2,
+    "the tuning log has not one gain change for each tuner");
 }
 
 static void lost_samples()
@@ -326,41 +414,76 @@ struct Bridge
   ~Bridge() { stop(); }
 };
 
-// Reads the frames itself, to see seq.
-static void seq_jumps_by_the_loss()
+// A client that reads the frames itself.
+struct FrameClient
 {
-  Bridge bridge;
-  std::string error;
-  const net::Handle client = net::begin_connect("127.0.0.1", bridge.server.port(), error);
-  std::vector<uint8_t> hello;
-  encode_hello(hello, radio_settings());
-  wait_for("connection", [&] { return net::send_some(client, hello.data(), hello.size()) > 0; });
-  wait_for("stream", [] { return initialised.load(); });
+  net::Handle fd;
   Decoder decoder;
   Message frame;
-  const auto next_seq = [&] {
+
+  explicit FrameClient(uint16_t port)
+  {
+    std::string error;
+    fd = net::begin_connect("127.0.0.1", port, error);
+    std::vector<uint8_t> hello;
+    encode_hello(hello, radio_settings());
+    wait_for("connection", [&] { return net::send_some(fd, hello.data(), hello.size()) > 0; });
+    wait_for("stream", [] { return initialised.load(); });
+  }
+  ~FrameClient() { net::close_socket(fd); }
+  const DataInfo &next()
+  {
     wait_for("frame", [&] {
       uint8_t bytes[4096];
-      const ptrdiff_t n = net::recv_some(client, bytes, sizeof(bytes));
+      const ptrdiff_t n = net::recv_some(fd, bytes, sizeof(bytes));
       if (n > 0)
         decoder.feed(bytes, static_cast<size_t>(n));
       return decoder.next(frame) == Decoder::Status::Message;
     });
-    return frame.data.seq;
-  };
-  feed(0);
-  const uint64_t first = next_seq();
-  feed(kBlock + 5000);
-  const uint64_t second = next_seq();
-  net::close_socket(client);
+    return frame.data;
+  }
+};
+
+static void seq_jumps_by_the_loss()
+{
+  Bridge bridge;
+  uint64_t first, second;
+  {
+    FrameClient client(bridge.server.port());
+    feed(0);
+    first = client.next().seq;
+    feed(kBlock + 5000);
+    second = client.next().seq;
+  }
   bridge.stop();
   require(first == 0 && second == kBlock + 5000, "seq after 5000 lost samples: " + std::to_string(second));
   require(bridge.statusLines.str().find("\"gaps\":1,\"lost\":5000}") != std::string::npos,
     "status lines: " + bridge.statusLines.str());
 }
 
+static void frames_tell_the_frequency_after_a_failure()
+{
+  Bridge bridge;
+  FrameClient client(bridge.server.port());
+  wait_for("start", [&] { return bridge.device.ready(); });
+  failingTuner = sdrplay_api_Tuner_B;
+  std::vector<uint8_t> tune;
+  encode_tune(tune, {1, 101600000, 45, 50, 5});
+  net::send_some(client.fd, tune.data(), tune.size());
+  uint32_t next = 0;
+  wait_for("frame at the new frequency", [&] {
+    feed(next);
+    next += kBlock;
+    return client.next().fc == 101600000;
+  });
+  failingTuner = 0;
+  require(client.frame.data.tuneGeneration == 0, "a failed retune shows as applied");
+}
+
+// On a radio so slow that the retune is applied 3 s after it was sent.
 static void retune_during_start_up()
 {
+  updateMs = 600;
   Bridge bridge;
   bool saveIq = false;
   Network network("Network", 100000000, 2000000, "", &saveIq, "127.0.0.1", bridge.server.port(),
@@ -382,6 +505,7 @@ static void retune_during_start_up()
   radioThread.join();
   network.stop();
   clientThread.join();
+  updateMs = 100;
   require(starting, "the radio was ready before the retune was sent");
   require(retuned && fcChanged && channels[0].tunerParams.rfFreq.rfHz == 101600000,
     "the retune was not applied");
@@ -394,9 +518,12 @@ int main()
     stream(false);
     stream(true);
     failing_device();
+    updates_only_what_changes(false);
+    updates_only_what_changes(true);
     lost_samples();
     seq_jumps_by_the_loss();
     retune_during_start_up();
+    frames_tell_the_frequency_after_a_failure();
   }
   catch (const std::exception &e)
   {

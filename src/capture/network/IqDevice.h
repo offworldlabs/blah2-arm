@@ -84,7 +84,8 @@ public:
   /// @param gainReductionA Gain reduction for tuner A (dB).
   /// @param gainReductionB Gain reduction for tuner B (dB).
   /// @param lnaState LNA state, shared by both tuners.
-  /// @return True if applied; fc() then returns the new frequency.
+  /// @return True if applied. Either way fc() then returns the frequency the
+  /// device is on: a retune can fail after it changed that.
   virtual bool retune(uint32_t fc, int gainReductionA, int gainReductionB,
     int lnaState) = 0;
 

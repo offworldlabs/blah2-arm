@@ -258,10 +258,10 @@ bool RspDuoDevice::retune(uint32_t fc, int gainReductionA, int gainReductionB,
   if (phase != Phase::Running || stopRequested.load())
     return false;
   bool fcChanged = false;
-  if (!radio->retune(fc, gainReductionA, gainReductionB, lnaState, fcChanged))
-    return false;
-  runningFc.store(fc);
-  return true;
+  const bool applied = radio->retune(fc, gainReductionA, gainReductionB, lnaState, fcChanged);
+  // Also when a gain failed: the frequency is set before the gains.
+  runningFc.store(radio->get_fc());
+  return applied;
 }
 
 iqstream::DeviceStatus RspDuoDevice::status()

@@ -174,7 +174,7 @@ private:
   uint32_t runResult = 0;
   std::string runDetail;
   std::atomic<bool> pumpStop{false};
-  /// @brief Last applied TUNE generation (high 32 bits) and the fc it left
+  /// @brief Last applied TUNE generation (high 32 bits) and the device's fc
   /// (low 32), stored together so a frame never pairs one with the other's
   /// previous value.
   std::atomic<uint64_t> tuning{0};

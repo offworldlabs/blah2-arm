@@ -38,7 +38,9 @@ using std::chrono::seconds;
 constexpr milliseconds kFirstRetry{1000};
 constexpr milliseconds kMaxRetry{5000};
 constexpr seconds kLogInterval{60};
-constexpr seconds kTuneTimeout{2};
+// A limit, not a delay. On a Mac an RSPduo takes 1.3 to 2.7 s for each tuner's
+// gain, and as long again for some frequency changes.
+constexpr seconds kTuneTimeout{8};
 // Frames come at least every 10 ms while a server streams, and opening the
 // device takes a few seconds at most, so a silent connection is a dead one.
 constexpr seconds kIdleTimeout{10};
@@ -550,7 +552,9 @@ bool Network::retune(uint32_t _fc, int gainReductionA, int gainReductionB,
   });
   if (connection != current || appliedGeneration < generation)
   {
-    log_error("Retune to " + std::to_string(_fc) + " Hz not applied by the server within 2 s");
+    log_error("Retune to " + std::to_string(_fc) + (connection != current || !streaming
+      ? " Hz not applied: the connection ended"
+      : " Hz not applied by the server within " + std::to_string(kTuneTimeout.count()) + " s"));
     return false;
   }
   fcChanged = fc != reportedFc;

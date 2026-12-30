@@ -47,6 +47,15 @@ private:
   int gain_reduction_nr_b;
   /// @brief LNA state
   int lna_state_nr;
+  /// @brief Tuners that may not have the gain and LNA state above, as a
+  /// bitmask of sdrplay_api_TunerSelectT: a retune() still owes them an update.
+  int gain_due_nr = 0;
+  /// @brief True if a frequency update failed, so the device may be on
+  /// another frequency than fc.
+  bool fc_unsure_fg = false;
+  /// @brief fc as last reported by retune(), so fcChanged also reports a
+  /// frequency applied by an earlier retune() that then failed on a gain.
+  uint32_t reported_fc_nr;
   /// @brief Decimation factor (integer).
   int nDecimation;
   /// @brief MW and FM notch filters.
@@ -258,14 +267,24 @@ public:
   /// validated against the same limits as validate(). LNA state is shared
   /// across both tuners (the SDRplay device has no independent per-tuner
   /// LNA control), unlike gain reduction.
+  ///
+  /// The frequency is set first, then the gains. After a failure part way the
+  /// device keeps what was applied (get_fc() tells the frequency), and the next
+  /// retune() sets the rest.
   /// @param fc Center frequency (Hz).
   /// @param gainReductionA Gain reduction for tuner A (dB).
   /// @param gainReductionB Gain reduction for tuner B (dB).
   /// @param lnaState LNA state (shared across both tuners).
-  /// @param fcChanged Set true if the applied fc differs from the previous fc.
+  /// @param fcChanged Set true if the applied fc differs from the fc last
+  /// reported.
   /// @return True if the retune was applied.
   bool retune(uint32_t fc, int gainReductionA, int gainReductionB,
     int lnaState, bool &fcChanged) override;
+
+  /// @brief The frequency the device is on, also after a retune() that failed.
+  /// Call from the thread that calls retune().
+  /// @return Center frequency (Hz).
+  uint32_t get_fc() const;
 
   /// @brief Whether process() has finished its start-up. Until then retune()
   /// is refused.

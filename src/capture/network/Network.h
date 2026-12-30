@@ -198,7 +198,7 @@ public:
   void replay(IqData *buffer1, IqData *buffer2, std::string file,
     bool loop) override;
 
-  /// @brief Send TUNE and wait up to 2 s for a DATA frame showing it applied.
+  /// @brief Send TUNE and wait up to 8 s for a DATA frame showing it applied.
   /// @details A TUNE applied after this gave up is still adopted from the
   /// stream, and the next HELLO carries it.
   /// @param fc Center frequency (Hz).

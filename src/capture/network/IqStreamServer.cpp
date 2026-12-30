@@ -59,7 +59,7 @@ constexpr seconds kUnreachableLogInterval{60};
 constexpr seconds kUnreachableNotice{30};
 constexpr seconds kLostLogInterval{60};
 // How long a TUNE may wait for a device that is still starting. blah2 gives up
-// on one after 2 s and sends it again, but takes it up if it is applied later.
+// on one after 8 s and sends it again, but takes it up if it is applied later.
 constexpr seconds kTuneWait{10};
 constexpr int kPollTimeoutMs = 100;
 constexpr int kErrorSendTimeoutMs = 500;
@@ -629,8 +629,10 @@ void IqStreamServer::tune_device()
     lock.unlock();
     const bool applied = ready && device.retune(tune.fc, tune.gainReductionA,
       tune.gainReductionB, tune.lnaState);
-    if (applied)
-      tuning.store((static_cast<uint64_t>(tune.generation) << 32) | device.fc());
+    // A retune that failed part way may have moved the frequency: the frames
+    // say so, under the old generation.
+    const uint64_t generation = applied ? tune.generation : tuning.load() >> 32;
+    tuning.store((generation << 32) | device.fc());
     lock.lock();
     if (!applied && !tuneStop)
       log_line("retune to " + std::to_string(tune.fc)

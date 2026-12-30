@@ -71,7 +71,8 @@ public:
   /// @brief The HELLO's fs.
   uint32_t fs() const override { return runningFs.load(); }
 
-  /// @brief The HELLO's fc, or the last one retune() applied.
+  /// @brief The HELLO's fc, or the last one retune() applied, also when it
+  /// then failed on a gain.
   uint32_t fc() const override { return runningFc.load(); }
 
   /// @brief RspDuo's overload state, onset counts and lost samples since

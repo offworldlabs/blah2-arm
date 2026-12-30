@@ -143,6 +143,7 @@ RspDuo::RspDuo(std::string _type, uint32_t _fc,
   ifType = ifModeMap[fs];
   usb_bulk_fg = _usbBulk;
   replay_mode_fg = false;
+  reported_fc_nr = _fc;
   capture_fg = saveIq;
   saveIqFileLocal = &saveIqFile;
   agc_bandwidth_nr = _bandwidthNumber;
@@ -369,7 +370,7 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
 
   std::lock_guard<std::mutex> lock(sdrplay_update_mutex);
 
-  bool changed = (_fc != fc);
+  const bool changed = (_fc != fc);
 
   if (replay_mode_fg)
   {
@@ -385,8 +386,37 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
     return true;
   }
 
-  if (changed)
+  // Which tuners get a gain update. With AGC off the driver takes 1.3 to 2.7 s
+  // for each on macOS, also when the gain is unchanged.
+  // AGC on: both, every time, as the driver moves their gains itself.
+  // AGC off: only a tuner whose gain or LNA state changes, or that an earlier
+  // retune still owes one, and both in one update when they go to the same.
+  // blah2 on the Pi runs this too: with AGC off it leaves out the updates that
+  // would change nothing there as well. The order is the same everywhere.
+  const bool agc = (agc_enable_nr != sdrplay_api_AGC_DISABLE);
+  if (agc || _lnaState != lna_state_nr)
   {
+    gain_due_nr = sdrplay_api_Tuner_Both;
+  }
+  if (_gainReductionA != gain_reduction_nr_a)
+  {
+    gain_due_nr |= sdrplay_api_Tuner_A;
+  }
+  if (_gainReductionB != gain_reduction_nr_b)
+  {
+    gain_due_nr |= sdrplay_api_Tuner_B;
+  }
+
+  if (changed || fc_unsure_fg)
+  {
+    // Any frequency update copies channel A's gain into rxChannelB, and some
+    // (101.6 to 204.64 MHz, 204.64 to 600 MHz) also set tuner B to it
+    // (measured, RSPduo, API 3.15.1). The driver does not say which, so B gets
+    // its own gain again whenever it differs from A's.
+    if (gain_reduction_nr_a != gain_reduction_nr_b)
+    {
+      gain_due_nr |= sdrplay_api_Tuner_B;
+    }
     // rfFreq lives on channel A only; in dual-tuner mode the frequency is
     // shared, so the update targets the device's own tuner selection (Both)
     chParams->tunerParams.rfFreq.rfHz = _fc;
@@ -397,8 +427,10 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
       std::cerr << "[RspDuo] Retune fc failed: " <<
         sdrplay_api_GetErrorString(err) << std::endl;
       chParams->tunerParams.rfFreq.rfHz = fc;
+      fc_unsure_fg = true;
       return false;
     }
+    fc_unsure_fg = false;
     fc = _fc;
   }
 
@@ -406,37 +438,49 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
   // (see SDRplay API Specification 3.14) — LNA state has no independent
   // update reason of its own. It has no per-tuner control on this device,
   // so the same value is written to both channels.
+  gain_reduction_nr_a = _gainReductionA;
+  gain_reduction_nr_b = _gainReductionB;
+  lna_state_nr = _lnaState;
   deviceParams->rxChannelA->tunerParams.gain.gRdB = _gainReductionA;
   deviceParams->rxChannelA->tunerParams.gain.LNAstate = _lnaState;
   deviceParams->rxChannelB->tunerParams.gain.gRdB = _gainReductionB;
   deviceParams->rxChannelB->tunerParams.gain.LNAstate = _lnaState;
-  if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_A,
-        sdrplay_api_Update_Tuner_Gr,
-        sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
+  // One update for Tuner_Both gives both tuners channel A's gain in the time
+  // of one, so it serves when both go to the same.
+  const bool together = !agc && gain_due_nr == sdrplay_api_Tuner_Both
+    && _gainReductionA == _gainReductionB;
+  for (sdrplay_api_TunerSelectT tuner : {sdrplay_api_Tuner_Both,
+    sdrplay_api_Tuner_A, sdrplay_api_Tuner_B})
   {
-    std::cerr << "[RspDuo] Retune Tuner A gain failed: " <<
-      sdrplay_api_GetErrorString(err) << std::endl;
-    return false;
+    if (!(gain_due_nr & tuner) || (tuner == sdrplay_api_Tuner_Both && !together))
+    {
+      continue;
+    }
+    // halted, see process()
+    if (!run_fg)
+    {
+      return false;
+    }
+    if ((err = sdrplay_api_Update(chosenDevice->dev, tuner,
+          sdrplay_api_Update_Tuner_Gr,
+          sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
+    {
+      std::cerr << "[RspDuo] Retune Tuner " <<
+        (together ? "A and B" : tuner == sdrplay_api_Tuner_A ? "A" : "B") <<
+        " gain failed: " << sdrplay_api_GetErrorString(err) << std::endl;
+      return false;
+    }
+    gain_due_nr &= ~tuner;
   }
-  // halted, see process()
-  if (!run_fg)
-  {
-    return false;
-  }
-  if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_B,
-        sdrplay_api_Update_Tuner_Gr,
-        sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
-  {
-    std::cerr << "[RspDuo] Retune Tuner B gain failed: " <<
-      sdrplay_api_GetErrorString(err) << std::endl;
-    return false;
-  }
-  gain_reduction_nr_a = _gainReductionA;
-  gain_reduction_nr_b = _gainReductionB;
-  lna_state_nr = _lnaState;
 
-  fcChanged = changed;
+  fcChanged = (fc != reported_fc_nr);
+  reported_fc_nr = fc;
   return true;
+}
+
+uint32_t RspDuo::get_fc() const
+{
+  return fc;
 }
 
 bool RspDuo::get_overload(bool &overloadA, bool &overloadB)
@@ -1029,16 +1073,25 @@ void *cbContext)
   switch (eventId)
   {
   case sdrplay_api_GainChange:
-    std::cerr << "[RspDuo] Gain change, tuner=" << tuner_str << " ";
+    std::cerr << "[RspDuo] Gain change, tuner=" <<
+      (tuner == sdrplay_api_Tuner_Both ? "sdrplay_api_Tuner_Both" : tuner_str) << " ";
     std::cerr << "gRdB=" << params->gainParams.gRdB << " ";
     std::cerr << "lnaGRdB=" << params->gainParams.lnaGRdB << " ";
     std::cerr << "systemGain=" << params->gainParams.currGain << std::endl;
-    g_tuningLog.add_gain_event(
-      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count()),
-      tuner == sdrplay_api_Tuner_A ? 1 : 2,
-      params->gainParams.gRdB, params->gainParams.lnaGRdB,
-      params->gainParams.currGain);
+    // An update for sdrplay_api_Tuner_Both reports once, for both tuners.
+    for (sdrplay_api_TunerSelectT one : {sdrplay_api_Tuner_A, sdrplay_api_Tuner_B})
+    {
+      if (!(tuner & one))
+      {
+        continue;
+      }
+      g_tuningLog.add_gain_event(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count()),
+        one == sdrplay_api_Tuner_A ? 1 : 2,
+        params->gainParams.gRdB, params->gainParams.lnaGRdB,
+        params->gainParams.currGain);
+    }
     break;
 
   case sdrplay_api_PowerOverloadChange:

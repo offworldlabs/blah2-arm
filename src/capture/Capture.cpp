@@ -74,15 +74,7 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
   });
 
   // retune poll thread: applies live fc/gain changes requested via the API
-  // and reports per-tuner RF overload state back to it
   std::thread tRetune([&]{
-    bool lastOverloadA = false;
-    bool lastOverloadB = false;
-    unsigned long lastOverloadCountA = 0;
-    unsigned long lastOverloadCountB = 0;
-    bool overloadReported = false;
-    auto lastRfStatusPost = std::chrono::steady_clock::now();
-
     while (true)
     {
       httplib::Client cli("http://" + ip_capture + ":"
@@ -160,6 +152,32 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
         }
       }
 
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+  });
+
+  // overload reporting thread: reports per-tuner RF overload state back to
+  // the API. Apart from the retune thread, because a retune can take 8 s
+  // (Network's limit) and the setup page takes a report over 10 s old to mean
+  // that blah2 has stopped.
+  std::thread tOverload([&]{
+    bool lastOverloadA = false;
+    bool lastOverloadB = false;
+    unsigned long lastOverloadCountA = 0;
+    unsigned long lastOverloadCountB = 0;
+    bool overloadReported = false;
+    auto lastRfStatusPost = std::chrono::steady_clock::now();
+
+    while (true)
+    {
+      httplib::Client cli("http://" + ip_capture + ":"
+        + std::to_string(port_capture));
+
+      // Taken before the state is read, so a report no older than a retune's
+      // ack never carries the state from before that retune.
+      auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
       // report overload state on change, with a periodic heartbeat so the
       // consumer can detect staleness
       bool overloadA = false, overloadB = false;
@@ -183,8 +201,6 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
             || countA != lastOverloadCountA || countB != lastOverloadCountB
             || sinceLastPost > std::chrono::seconds(2))
         {
-          auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
           std::string body = std::string(overloadA ? "1" : "0") + ","
             + (overloadB ? "1" : "0") + "," + std::to_string(now) + ","
             + std::to_string(countA) + "," + std::to_string(countB);
@@ -239,6 +255,7 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
   }
   t1.join();
   tRetune.join();
+  tOverload.join();
   tPeakStatus.join();
 }
 
