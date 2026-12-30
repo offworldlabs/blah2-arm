@@ -89,11 +89,8 @@ var iqdata = '';
 // "undefined" onto the first message after every start. On the detection socket
 // that made JSON.parse throw, so the first frame was always discarded and
 // /api/detection briefly served the garbage; the same applied to all five.
-var data_map = '';
 var data_detection = '';
 var data_timestamp = '';
-var data_timing = '';
-var data_iqdata = '';
 var capture = false;
 
 // api server
@@ -327,18 +324,22 @@ const server_map = net.createServer((socket)=>{
   // A peer that dies abruptly resets the connection, which arrives as an
   // 'error' event; unhandled, Node throws it and the whole API exits.
   socket.on("error", (err) => console.error(`map socket error: ${err.message}`));
+  // One buffer per connection, not per port: a second connection (or the
+  // unfinished frame of one that died mid-send) must never splice its bytes
+  // into blah2's stream. Same for the listeners below.
+  let buf = '';
     socket.on("data",(msg)=>{
         // Test the chunk's last character, never the accumulated buffer's.
-        // `data_map + s` is a lazy rope, and reading data_map's last character
+        // `buf + s` is a lazy rope, and reading buf's last character
         // flattens the whole rope on every TCP chunk, which made ingest
         // quadratic in map size. A chunk is never empty, so its last
-        // character is the buffer's. Same rule for the three listeners below.
+        // character is the buffer's. Same rule for the listeners below.
         const s = msg.toString();
-        data_map += s;
+        buf += s;
         if (s.charCodeAt(s.length - 1) === 125)  // '}'
         {
-          map = data_map;
-          data_map = '';
+          map = buf;
+          buf = '';
         }
     });
     socket.on("close",()=>{
@@ -353,9 +354,18 @@ const server_detection = net.createServer((socket)=>{
   // A peer that dies abruptly resets the connection, which arrives as an
   // 'error' event; unhandled, Node throws it and the whole API exits.
   socket.on("error", (err) => console.error(`detection socket error: ${err.message}`));
+  // Only whole frames reach the shared queue drained below (see the map
+  // listener for why the buffer is per connection).
+  let buf = '';
   socket.on("data", (msg)=>{
-      data_detection += msg.toString();
-      drainDetections();
+      const s = msg.toString();
+      buf += s;
+      if (s.charCodeAt(s.length - 1) === 125)  // '}'
+      {
+        data_detection += buf;
+        buf = '';
+        drainDetections();
+      }
   });
   socket.on("close",()=>{
       console.log("Connection closed.");
@@ -434,13 +444,14 @@ const server_timing = net.createServer((socket)=>{
   // A peer that dies abruptly resets the connection, which arrives as an
   // 'error' event; unhandled, Node throws it and the whole API exits.
   socket.on("error", (err) => console.error(`timing socket error: ${err.message}`));
+  let buf = '';
   socket.on("data",(msg)=>{
     const s = msg.toString();
-    data_timing += s;
+    buf += s;
     if (s.charCodeAt(s.length - 1) === 125)
     {
-      timing = data_timing;
-      data_timing = '';
+      timing = buf;
+      buf = '';
     }
   });
   socket.on("close",()=>{
@@ -454,13 +465,14 @@ const server_iqdata = net.createServer((socket)=>{
   // A peer that dies abruptly resets the connection, which arrives as an
   // 'error' event; unhandled, Node throws it and the whole API exits.
   socket.on("error", (err) => console.error(`iqdata socket error: ${err.message}`));
+  let buf = '';
   socket.on("data",(msg)=>{
     const s = msg.toString();
-    data_iqdata += s;
+    buf += s;
     if (s.charCodeAt(s.length - 1) === 125)
     {
-      iqdata = data_iqdata;
-      data_iqdata = '';
+      iqdata = buf;
+      buf = '';
     }
   });
   socket.on("close",()=>{
