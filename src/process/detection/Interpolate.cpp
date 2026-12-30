@@ -108,10 +108,20 @@ std::unique_ptr<Detection> Interpolate::process(Detection *x, Map<std::complex<d
         intSnrDoppler = snr[i];
       }
     }
+    const double intSnr2 = std::max(std::max(intSnrDelay, intSnrDoppler), snr[i]);
+    // JSON has no NaN or infinity, so one non-finite value would leave the
+    // three arrays out of step. A map cell of exactly zero makes the map's
+    // noise floor -inf and the CFAR SNR +inf (Map::set_metrics), which no fit
+    // can repair: skip such a detection rather than emit it.
+    if (!std::isfinite(intDelay) || !std::isfinite(intDoppler)
+        || !std::isfinite(intSnr2))
+    {
+      continue;
+    }
     // store interpolated detections
     delay2.push_back(intDelay);
     doppler2.push_back(intDoppler);
-    snr2.push_back(std::max(std::max(intSnrDelay, intSnrDoppler), snr[i]));
+    snr2.push_back(intSnr2);
   }
 
   // create detection

@@ -102,6 +102,27 @@ TEST_CASE("Zero_Neighbour_Gives_No_NaN", "[interpolate]")
   CHECK(json_ok(*out));
 }
 
+/// @details The same zero cell, with the noise floor computed as blah2 does
+/// (Map::set_metrics) and the input SNR as CFAR computes it. The zero cell
+/// makes the noise floor -inf and the SNR +inf, which no fit can repair: the
+/// detection must be skipped, not emitted with a value JSON cannot hold.
+TEST_CASE("Zero_Cell_With_Real_Noise_Floor_Keeps_Json_Valid", "[interpolate]")
+{
+  Fixture f;
+  f.map.data[2][1] = 0;
+  f.map.set_metrics();
+  REQUIRE(std::isinf(f.map.noisePower));
+  const double cfarSnr = 10 * std::log10(std::abs(f.map.data[2][2])) - f.map.noisePower;
+  std::unique_ptr<Detection> out = f.run(cfarSnr);
+  for (size_t i = 0; i < out->get_nDetections(); i++)
+  {
+    CHECK(std::isfinite(out->get_delay()[i]));
+    CHECK(std::isfinite(out->get_doppler()[i]));
+    CHECK(std::isfinite(out->get_snr()[i]));
+  }
+  CHECK(json_ok(*out));
+}
+
 /// @details The ordinary case is unchanged: symmetric neighbours on both axes
 /// leave the detection where it is, at the middle cell's level.
 TEST_CASE("Symmetric_Peak_Unchanged", "[interpolate]")
