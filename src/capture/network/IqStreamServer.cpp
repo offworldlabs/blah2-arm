@@ -57,6 +57,10 @@ constexpr seconds kUnreachableLogInterval{60};
 // The status names an address that has not answered for this long; a client
 // that is still starting is no news.
 constexpr seconds kUnreachableNotice{30};
+constexpr seconds kLostLogInterval{60};
+// How long a TUNE may wait for a device that is still starting. blah2 gives up
+// on one after 2 s and sends it again, but takes it up if it is applied later.
+constexpr seconds kTuneWait{10};
 constexpr int kPollTimeoutMs = 100;
 constexpr int kErrorSendTimeoutMs = 500;
 constexpr size_t kMaxLingering = 8;
@@ -387,6 +391,7 @@ void IqStreamServer::run()
         + " time(s): samples were lost before framing");
       overrunsLogged = overrunCount;
     }
+    log_lost();
     publish(streaming && now >= nextStatus);
   }
 
@@ -588,16 +593,48 @@ void IqStreamServer::handle(const Message &m)
         end_session("TUNE before HELLO");
         return;
       }
-      if (device.retune(m.tune.fc, m.tune.gainReductionA, m.tune.gainReductionB,
-          m.tune.lnaState))
-        tuning.store((static_cast<uint64_t>(m.tune.generation) << 32) | device.fc());
-      else
-        log_line("retune to " + std::to_string(m.tune.fc) + " Hz refused by the device");
+      {
+        std::lock_guard<std::mutex> lock(tuneMutex);
+        waitingTune = m.tune;
+        tuneReceived = Clock::now();
+        tuneWaiting = true;
+      }
+      tuneSignal.notify_one();
       return;
     case MessageType::Data:
     case MessageType::Error:
       end_session(std::string("client sent ") + (m.type == MessageType::Data ? "DATA" : "ERROR"));
       return;
+  }
+}
+
+void IqStreamServer::tune_device()
+{
+  std::unique_lock<std::mutex> lock(tuneMutex);
+  while (!tuneStop)
+  {
+    if (!tuneWaiting)
+    {
+      tuneSignal.wait(lock);
+      continue;
+    }
+    const bool ready = device.ready();
+    if (!ready && Clock::now() - tuneReceived < kTuneWait)
+    {
+      tuneSignal.wait_for(lock, kPumpInterval);
+      continue;
+    }
+    const Tune tune = waitingTune;
+    tuneWaiting = false;
+    lock.unlock();
+    const bool applied = ready && device.retune(tune.fc, tune.gainReductionA,
+      tune.gainReductionB, tune.lnaState);
+    if (applied)
+      tuning.store((static_cast<uint64_t>(tune.generation) << 32) | device.fc());
+    lock.lock();
+    if (!applied && !tuneStop)
+      log_line("retune to " + std::to_string(tune.fc)
+        + (ready ? " Hz refused by the device" : " Hz dropped: the device is still starting"));
   }
 }
 
@@ -635,11 +672,14 @@ void IqStreamServer::open_device(const Hello &hello)
   buffer2 = std::make_unique<IqData>(samples);
   queueLimit = samples;
   nextSeq = 0;
-  dropping = false;
+  deviceLost = 0;
+  jumping = false;
   peakWindow.clear();
   tuning.store(device.fc());
   deviceDone.store(false);
   pumpStop.store(false);
+  tuneStop = false;
+  tuneWaiting = false;
   runResult = 0;
   runDetail.clear();
   streaming = true;
@@ -657,6 +697,7 @@ void IqStreamServer::open_device(const Hello &hello)
     wake();
   });
   pumpThread = std::thread(&IqStreamServer::pump, this);
+  tuneThread = std::thread(&IqStreamServer::tune_device, this);
   state = "streaming";
   detail.clear();
   log_line("streaming at " + std::to_string(device.fs()) + " Hz, fc "
@@ -716,12 +757,21 @@ void IqStreamServer::end_session(const std::string &why)
   std::string reason;
   if (streaming)
   {
-    device.stop();
-    if (deviceThread.joinable())
-      deviceThread.join();
+    {
+      std::lock_guard<std::mutex> lock(tuneMutex);
+      tuneStop = true;
+    }
+    tuneSignal.notify_one();
+    // Before the device, which can take seconds to stop: samples nobody is
+    // left to read are not lost.
     pumpStop.store(true);
     if (pumpThread.joinable())
       pumpThread.join();
+    device.stop();
+    if (tuneThread.joinable())
+      tuneThread.join();
+    if (deviceThread.joinable())
+      deviceThread.join();
     streaming = false;
     code = runResult;
     reason = runDetail;
@@ -836,8 +886,14 @@ void IqStreamServer::drain()
   if (available == 0)
     return;
 
-  // seq counts every sample taken from the device, so a dropped frame leaves
-  // exactly its own length as the jump the client sees.
+  // seq counts every sample the device produced, so what it lost and what a
+  // dropped frame held are exactly the jump the client sees.
+  if (status.lost > deviceLost)
+  {
+    count_lost(lostInDevice, status.lost - deviceLost);
+    nextSeq += status.lost - deviceLost;
+    deviceLost = status.lost;
+  }
   std::vector<Frame> frames;
   for (uint32_t done = 0; done < available;)
   {
@@ -855,17 +911,38 @@ void IqStreamServer::drain()
     {
       if (queuedSamples + frame.nSamples > queueLimit)
       {
-        if (!dropping)
-          gaps.fetch_add(1);
-        dropping = true;
+        count_lost(lostInQueue, frame.nSamples);
         continue;
       }
-      dropping = false;
+      jumping = false;
       queuedSamples += frame.nSamples;
       queue.push_back(std::move(frame));
     }
   }
   wake();
+}
+
+void IqStreamServer::count_lost(std::atomic<uint64_t> &counter, uint64_t samples)
+{
+  // One gap per jump of seq, however many losses it covers.
+  if (!jumping)
+    gaps.fetch_add(1);
+  jumping = true;
+  counter.fetch_add(samples);
+}
+
+void IqStreamServer::log_lost()
+{
+  const uint64_t inDevice = lostInDevice.load();
+  const uint64_t inQueue = lostInQueue.load();
+  const Clock::time_point now = Clock::now();
+  if (inDevice + inQueue == lostLogged || now < nextLostLog)
+    return;
+  log_line("samples lost per channel since the start: " + std::to_string(inDevice)
+    + " in the device, " + std::to_string(inQueue) + " dropped for a slow client; gaps: "
+    + std::to_string(gaps.load()));
+  lostLogged = inDevice + inQueue;
+  nextLostLog = now + kLostLogInterval;
 }
 
 void IqStreamServer::enter_error_state(uint32_t code, const std::string &why)
@@ -889,7 +966,8 @@ void IqStreamServer::publish(bool periodic)
     << json_escape(detail) << "\",\"source\":\"" << json_escape(device.source())
     << "\",\"fs\":" << fs << ",\"fc\":" << fc << ",\"client\":"
     << (client ? "true" : "false") << ",\"samples\":" << samplesSent
-    << ",\"gaps\":" << gaps.load() << "}\n" << std::flush;
+    << ",\"gaps\":" << gaps.load()
+    << ",\"lost\":" << lostInDevice.load() + lostInQueue.load() << "}\n" << std::flush;
   printedOnce = true;
   lastState = state;
   lastDetail = detail;

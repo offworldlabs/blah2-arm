@@ -48,36 +48,44 @@ if(WIN32)
 else()
   set(SDRPLAY_LIBRARY_SOURCE ${BRIDGE_DIR}/SdrplayLibraryPosix.cpp)
 endif()
-add_executable(retina-sdr-bridge
-  ${BRIDGE_DIR}/main.cpp
+# Everything but that half is a library, which the stream test links too.
+add_library(rspduo_device STATIC
   ${BRIDGE_DIR}/RspDuoDevice.cpp
   ${BRIDGE_DIR}/SdrplayApi.cpp
-  ${SDRPLAY_LIBRARY_SOURCE}
   ${BLAH2_SRC}/capture/rspduo/RspDuo.cpp
   ${BLAH2_SRC}/capture/Source.cpp
   ${BLAH2_SRC}/data/TuningLog.cpp
 )
-target_include_directories(retina-sdr-bridge SYSTEM PRIVATE ${SDRPLAY_INC})
-target_link_libraries(retina-sdr-bridge PRIVATE iqstream_server ${CMAKE_DL_LIBS})
+target_include_directories(rspduo_device PUBLIC ${BRIDGE_DIR})
+target_include_directories(rspduo_device SYSTEM PUBLIC ${SDRPLAY_INC})
+target_link_libraries(rspduo_device PUBLIC iqstream_server)
 if(WIN32)
-  # The registry and the service manager.
-  target_link_libraries(retina-sdr-bridge PRIVATE advapi32)
   # sdrplay_api.h declares the functions dllimport for Windows; SdrplayApi.cpp
   # defines them here instead. The header leaves the qualifier to the build.
-  target_compile_definitions(retina-sdr-bridge PRIVATE "_SDRPLAY_DLL_QUALIFIER=")
+  target_compile_definitions(rspduo_device PUBLIC "_SDRPLAY_DLL_QUALIFIER=")
 endif()
 # RspDuo.h marks some of its overrides and not others. Clang warns about the
 # mix; GCC, which builds blah2, has no such warning.
-target_compile_options(retina-sdr-bridge PRIVATE -Wno-inconsistent-missing-override)
+target_compile_options(rspduo_device PUBLIC -Wno-inconsistent-missing-override)
+
+add_executable(retina-sdr-bridge
+  ${BRIDGE_DIR}/main.cpp
+  ${SDRPLAY_LIBRARY_SOURCE}
+)
+target_link_libraries(retina-sdr-bridge PRIVATE rspduo_device ${CMAKE_DL_LIBS})
+if(WIN32)
+  # The registry and the service manager.
+  target_link_libraries(retina-sdr-bridge PRIVATE advapi32)
+endif()
 
 if(BUILD_TESTING)
   enable_testing()
-  # The server streams a fake device to blah2's Network source over loopback.
+  # The server streams a fake device, and the RSPduo's on a fake SDRplay
+  # library, to blah2's Network source over loopback.
   add_executable(testBridgeStream
     ${BRIDGE_DIR}/test/TestBridgeStream.cpp
     ${BLAH2_SRC}/capture/network/Network.cpp
-    ${BLAH2_SRC}/capture/Source.cpp
   )
-  target_link_libraries(testBridgeStream PRIVATE iqstream_server)
+  target_link_libraries(testBridgeStream PRIVATE rspduo_device)
   add_test(NAME testBridgeStream COMMAND testBridgeStream)
 endif()

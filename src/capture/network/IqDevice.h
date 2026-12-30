@@ -1,10 +1,11 @@
 /// @file IqDevice.h
 /// @class IqDevice
 /// @brief A two-channel IQ source that IqStreamServer streams to a client.
-/// @details The server calls probe(), open(), retune() and stop() from its
-/// own thread, run() from a device thread, and fs(), fc() and status() from
-/// its pump thread while run() is active, so those last three, retune() and
-/// stop() must be thread-safe. ERROR codes are the iqstream::kError* values.
+/// @details The server calls probe(), open() and stop() from its own thread,
+/// run() from a device thread, and while run() is active ready() and retune()
+/// from a tuning thread and fs(), fc() and status() from its pump thread, so
+/// those five and stop() must be thread-safe. ERROR codes are the
+/// iqstream::kError* values.
 
 #ifndef IQDEVICE_H
 #define IQDEVICE_H
@@ -18,7 +19,7 @@
 namespace iqstream
 {
 
-/// @brief Overload and peak level, as DATA reports them.
+/// @brief Overload, peak level and lost samples, as DATA reports them.
 struct DeviceStatus
 {
   bool overloadA = false;
@@ -30,6 +31,9 @@ struct DeviceStatus
   /// (0 = full scale). -200 when there is none.
   double peakDbfsA = -200.0;
   double peakDbfsB = -200.0;
+  /// @brief Samples per channel lost since open() before they reached run()'s
+  /// buffers. Never goes down.
+  uint64_t lost = 0;
 };
 
 class IqDevice
@@ -66,11 +70,16 @@ public:
   /// @return 0 after stop(), else kErrorDeviceError.
   virtual uint32_t run(IqData *buffer1, IqData *buffer2, std::string &detail) = 0;
 
-  /// @brief Make run() return within 1 s and release the device, so that
-  /// open() can be called again. Thread-safe; harmless when not running.
+  /// @brief Make run() return within 1 s and a retune() in progress as soon as
+  /// it can, and release the device, so that open() can be called again.
+  /// Thread-safe; harmless when not running.
   virtual void stop() = 0;
 
-  /// @brief Live retune while run() is active.
+  /// @brief False while run() is still starting the device and retune() would
+  /// be refused: the server holds a TUNE until it is true.
+  virtual bool ready() const { return true; }
+
+  /// @brief Live retune while run() is active. May take its time.
   /// @param fc Centre frequency (Hz).
   /// @param gainReductionA Gain reduction for tuner A (dB).
   /// @param gainReductionB Gain reduction for tuner B (dB).
@@ -85,8 +94,8 @@ public:
   /// @brief Centre frequency tuned (Hz), sent as DATA.fc.
   virtual uint32_t fc() const = 0;
 
-  /// @brief Overload state and counts, and the peak level since the
-  /// previous call.
+  /// @brief Overload state and counts, the peak level since the previous call,
+  /// and the samples lost.
   virtual DeviceStatus status() = 0;
 };
 

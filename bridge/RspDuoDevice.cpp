@@ -158,7 +158,7 @@ uint32_t RspDuoDevice::open(const iqstream::Hello &settings, std::string &detail
   radio = std::make_unique<RspDuo>("RspDuo", settings.fc, settings.fs, "", &saveIq,
     settings.agcSetPoint, settings.bandwidthNumber, settings.gainReductionA,
     settings.gainReductionB, settings.lnaState, settings.dabNotch, settings.rfNotch,
-    verbose);
+    verbose, true);
   try
   {
     radio->start();
@@ -171,8 +171,9 @@ uint32_t RspDuoDevice::open(const iqstream::Hello &settings, std::string &detail
     return iqstream::kErrorDeviceError;
   }
 
-  // This session's onset counts and peak hold start here.
+  // This session's counts and peak hold start here.
   radio->get_overload_counts(overloadBaseA, overloadBaseB);
+  lostBase = radio->get_lost_samples();
   double peakA = 0, peakB = 0;
   radio->get_peak_dbfs(peakA, peakB);
   runningFs.store(settings.fs);
@@ -254,7 +255,7 @@ bool RspDuoDevice::retune(uint32_t fc, int gainReductionA, int gainReductionB,
   int lnaState)
 {
   std::lock_guard<std::mutex> lock(mutex);
-  if (phase != Phase::Running)
+  if (phase != Phase::Running || stopRequested.load())
     return false;
   bool fcChanged = false;
   if (!radio->retune(fc, gainReductionA, gainReductionB, lnaState, fcChanged))
@@ -274,5 +275,6 @@ iqstream::DeviceStatus RspDuoDevice::status()
   s.overloadCountA = static_cast<uint32_t>(countA - overloadBaseA);
   s.overloadCountB = static_cast<uint32_t>(countB - overloadBaseB);
   radio->get_peak_dbfs(s.peakDbfsA, s.peakDbfsB);
+  s.lost = radio->get_lost_samples() - lostBase;
   return s;
 }

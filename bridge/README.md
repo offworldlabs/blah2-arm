@@ -74,6 +74,9 @@ docs/iq-stream.md.
 - `--stop-on-stdin-eof` (off by default) also stops it that way when stdin
   reaches end of file: a parent without a console keeps a pipe to stdin open
   and closes it to stop the bridge, which then also stops if the parent dies.
+- Keep a few cores free. SDRplay's service has a low priority, and on a Mac with
+  every core busy the radio loses samples. The status line counts them (`lost`)
+  and `seq` jumps by them: see "Lost samples" in docs/iq-stream.md.
 - A missing API, no RSPduo, bad settings or a device error never end the
   process: the state is reported, and the next HELLO tries again.
 
@@ -125,6 +128,8 @@ SDRplay's library prints goes to stderr.
   settings in each HELLO. `RspDuo::fatal_handler` turns RspDuo's exits into
   an error reported to the client, and `RspDuo::halt()` ends `process()`, so
   a reconnecting blah2 can open the device again.
+- The bridge opens the radio with USB bulk transfers; blah2 on the Pi uses
+  isochronous ones.
 
 ## Third-party code
 
@@ -136,13 +141,13 @@ SDRplay's library prints goes to stderr.
 
 ## Not proved without hardware
 
-- Dual-tuner streaming from an RSPduo on macOS.
-- The version check against SDRplay's 3.15.1 library.
-- USB transfer mode (isochronous, as on the Pi).
-- A/B sample alignment.
-- Real retune and overload reporting.
-- A sustained 2 MS/s per channel from a real RSPduo.
-- Stop and reconnect timing with a real device (set-up takes about 1 s).
+An RSPduo on macOS (Apple silicon, API 3.15.1) has streamed both tuners at 2 MHz,
+been retuned, stopped and opened again. These have not been tried:
+
+- A/B alignment on a signal both tuners receive. The driver gives both tuners
+  the same sample numbers, but no antennas were connected.
+- Overload reporting.
+- Streams longer than 100 seconds.
 - Recovery after an SDRplay error part way through set-up.
 - On Windows, anything past the install checks: the bridge has not run with
   SDRplay's Windows API, its service or an RSPduo.

@@ -9,7 +9,9 @@
 /// over the stream's last second: the 1 s peak blah2 reads from a local
 /// RSPduo. Frames wait in a send queue of about one second; when a
 /// slow client lets it fill, frames are dropped (DATA.seq jumps) rather than
-/// ever stalling the device. TUNE calls IqDevice::retune(). One JSON status
+/// ever stalling the device. DATA.seq also jumps by the samples the device
+/// lost. TUNE calls IqDevice::retune() once the device is ready for it, on a
+/// thread of its own: an RSPduo's retune can take seconds. One JSON status
 /// line per state change, and every 5 s while streaming, goes to statusOut;
 /// logs go to stderr.
 ///
@@ -25,6 +27,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -114,6 +117,7 @@ private:
   void reject_busy(net::Handle fd);
   void read_client();
   void handle(const Message &message);
+  void tune_device();
   void open_device(const Hello &hello);
   void write_client();
   void end_session(const std::string &why);
@@ -122,6 +126,8 @@ private:
   void service_lingering(const pollfd *fds, size_t count);
   void pump();
   void drain();
+  void count_lost(std::atomic<uint64_t> &counter, uint64_t samples);
+  void log_lost();
   void enter_error_state(uint32_t code, const std::string &why);
   void publish(bool periodic);
   void wake();
@@ -173,11 +179,24 @@ private:
   /// previous value.
   std::atomic<uint64_t> tuning{0};
   uint64_t nextSeq = 0;
-  bool dropping = false;
+  /// @brief DeviceStatus::lost as far as nextSeq includes it.
+  uint64_t deviceLost = 0;
+  /// @brief Samples were lost since the last frame queued: the next one jumps.
+  bool jumping = false;
   std::vector<int16_t> scratch;
   /// @brief The pump's peak readings taken in the last second of this
   /// stream, oldest first; cleared when a stream opens.
   std::deque<PeakReading> peakWindow;
+
+  // TUNEs, run() to tune thread. Only the newest waits, as each sets
+  // everything the one before it did.
+  std::thread tuneThread;
+  std::mutex tuneMutex;
+  std::condition_variable tuneSignal;
+  bool tuneStop = false;
+  bool tuneWaiting = false;
+  Tune waitingTune;
+  std::chrono::steady_clock::time_point tuneReceived;
 
   // Send queue, pump to run() thread.
   std::mutex queueMutex;
@@ -192,6 +211,11 @@ private:
   std::atomic<uint64_t> gaps{0};
   std::atomic<uint64_t> overruns{0};
   uint64_t overrunsLogged = 0;
+  /// @brief Samples per channel lost in the device, and dropped from the queue.
+  std::atomic<uint64_t> lostInDevice{0};
+  std::atomic<uint64_t> lostInQueue{0};
+  uint64_t lostLogged = 0;
+  std::chrono::steady_clock::time_point nextLostLog;
   bool printedOnce = false;
   std::string lastState;
   std::string lastDetail;

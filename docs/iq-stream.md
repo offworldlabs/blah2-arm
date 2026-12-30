@@ -137,7 +137,7 @@ costs nothing. A frame is at most 2 MiB plus 64 bytes.
 
 | Field | Rule |
 | --- | --- |
-| `seq` | Counts every sample the device produced since HELLO, including dropped ones. Frame `k+1` starts at `seq_k + n_samples_k` unless samples were dropped; the jump is exactly the number dropped. |
+| `seq` | Counts every sample the device produced since HELLO, including lost ones: those the device lost itself (see [Lost samples](#lost-samples)) and those dropped from the send queue. Frame `k+1` starts at `seq_k + n_samples_k` unless samples were lost; the jump is exactly the number lost. A loss in the device shows at the next frame cut once it is known. |
 | `tune_generation`, `fc` | Always a matching pair: frames before a TUNE is applied carry the old generation and old `fc`, frames after carry the TUNE's `generation` and the `fc` the device then reports. 0 and the HELLO's `fc` (as the device set it) until the first TUNE. |
 | `peak_dbfs_a/b` | The highest peak the device reported over the last second of the stream (less right after HELLO). The server reads the device's peak about every 5 ms, so a frame carries the 1 s peak blah2 reads from a local RSPduo once a second. `round(dBFS × 100)`, 0 = full scale. No peak, or below -200 dBFS, is sent as -20000; the value is clamped to at most +20000. |
 | samples | Lossless for a device delivering int16 (the RSPduo). Other values are rounded half away from zero and clipped to int16, NaN as -32768, as in the IQ cache. |
@@ -157,11 +157,16 @@ costs nothing. A frame is at most 2 MiB plus 64 bytes.
 - Frames are cut from what the device delivered at least every 10 ms, at
   most 262144 samples each. The device is never slowed by a slow client: frames
   wait in a send queue of about 1 s of samples, and when it is full new frames
-  are dropped, `seq` jumps by the samples dropped, and the drop counts as one
-  gap.
-- TUNE retunes the device. If the device accepts it, later frames carry its
-  generation and the new `fc`; if not, nothing changes and the client's wait
-  for the generation times out.
+  are dropped and `seq` jumps by the samples dropped. Each jump of `seq` counts
+  as one gap, whatever caused it.
+- TUNE retunes the device while frames keep flowing. If the device accepts it,
+  later frames carry its generation and the new `fc`; if not, nothing changes
+  and the client's wait for the generation times out. A TUNE that arrives while
+  the device is still starting is applied as soon as it is ready, unless that
+  takes over 10 s. When several wait, only the newest is applied.
+- An RSPduo changes frequency at once, then sets the gain of each tuner. The
+  driver takes 1.3 to 2.7 s for each gain on a busy Mac, changed or not, and
+  until both are set the frames still carry the old generation and `fc`.
 - TUNE before HELLO, a second HELLO, DATA or ERROR from the client, a protocol
   error, EOF or a socket error ends the session.
 - Ending a session, for any reason: stop the device, close the client, state
@@ -184,6 +189,31 @@ costs nothing. A frame is at most 2 MiB plus 64 bytes.
 - With `saveIq` on, write each frame's raw int16 samples to the save file, the
   RspDuo format, so replay works.
 
+## Lost samples
+
+SDRplay's driver numbers every sample, and the bridge compares those numbers
+with the samples it was handed. What is missing makes `seq` jump and adds to
+`lost` in the status line.
+
+- An RSPduo at 2 MHz loses nothing while the computer has CPU time to spare. On
+  a Mac with every core busy (load 20 to 29 on 15 cores), 5 to 60% of the
+  samples went missing.
+- SDRplay's service reads the radio. macOS runs it at priority 20 and ordinary
+  programs at 31, so it is the first to be starved: its USB transfers time out
+  ("transfer error: timed out" in `/Library/Logs/sdrplayservice_err.log`).
+  Leaving a few cores free, for example with Docker Desktop's CPU limit, is what
+  helps. The bridge cannot raise the service's priority without root.
+- The driver hands samples over through a buffer of about half a second. When
+  the bridge itself is starved for longer, the driver's numbers leap ahead by a
+  whole buffer, and often fall back within 150 ms. So a leap of half a second or
+  more counts as a loss only when a second of samples has followed it. Until
+  then `seq` and `lost` do not show it.
+- After such a stall the driver may go on up to half a second late, and give
+  some samples twice or out of order, until the device is opened again.
+
+In four 24 s streams with 10 s of such a load, the samples delivered and lost
+together came to within 1% of what the clock says the radio produced.
+
 ## Status lines
 
 The bridge and the stand-in print one JSON object per line on stdout, at
@@ -191,7 +221,7 @@ every change of state, detail, client, `fs` or `fc`, and every 5 s while
 streaming. Logs go to stderr.
 
 ```json
-{"state":"streaming","detail":"","source":"rspduo","fs":2000000,"fc":204640000,"client":true,"samples":120000000,"gaps":0}
+{"state":"streaming","detail":"","source":"rspduo","fs":2000000,"fc":204640000,"client":true,"samples":120000000,"gaps":0,"lost":0}
 ```
 
 | Key | Meaning |
@@ -202,10 +232,15 @@ streaming. Logs go to stderr.
 | `fs`, `fc` | The device's values while it is open, else 0 |
 | `client` | A client is connected; for a server that connects, one that has sent its HELLO |
 | `samples` | Samples per channel sent since the process started |
-| `gaps` | Losses since the process started: send-queue drops (the client sees a `seq` jump) and capture-buffer overruns (logged; `seq` cannot show them) |
+| `gaps` | Losses since the process started: jumps of `seq` and capture-buffer overruns (logged; `seq` cannot show them) |
+| `lost` | Samples per channel lost since the process started, in the device and from the send queue: the sum of the `seq` jumps |
+
+Keys may be added; a reader ignores those it does not know.
 
 SIGTERM or SIGINT stops the device, closes the client, prints state `stopped`,
-and the process exits 0 within 2 s. On Windows the console control events do
+and the process exits 0 within 2 s. If the RSPduo is starting or being retuned,
+the driver first has to finish the gain it is setting, which adds up to 3 s on a
+busy Mac. On Windows the console control events do
 the same: Ctrl+C, Ctrl+Break, console close, logoff and shutdown (for the last
 three the process waits up to 4 s for the device to be released, as Windows
 then ends it).
