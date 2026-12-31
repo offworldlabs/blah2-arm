@@ -10,6 +10,7 @@
 #include <string>
 #include <cstdint>
 #include <asio.hpp>
+#include <chrono>
 
 class Socket 
 {
@@ -26,6 +27,13 @@ private:
     /// @brief True from a failed send until the next successful one, so a
     /// dead connection logs once rather than once per frame.
     bool failing = false;
+
+    /// @brief When the last reconnect was attempted, to try at most once a second.
+    std::chrono::steady_clock::time_point lastAttempt{};
+
+    /// @brief Reopen a dropped connection, at most once a second.
+    /// @return True if the socket is connected afterwards.
+    bool reconnect();
 
 public:
     /// @brief Constructor for Socket.
