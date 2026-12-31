@@ -9,6 +9,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 #include <fstream>
 #include <unordered_map>
 #include <iostream>
@@ -66,7 +67,10 @@ std::atomic<unsigned long> overload_count_b_fg{0};
 
 // global variables
 FILE *file_replay = NULL;
-short *buffer_16_ar = NULL;
+// Interleaved IIQQ samples of one A+B callback pair. Grown once to the
+// largest callback seen and reused, so the SDK's streaming thread never
+// allocates; stream A fills the A half, stream B the B half, then B consumes.
+std::vector<short> buffer_16_ar;
 std::string file;
 short max_a_nr = 0;
 short max_b_nr = 0;
@@ -779,13 +783,9 @@ unsigned int reset, void *cbContext)
   unsigned int j = 0;
 
   // process stream callback data
-  buffer_16_ar = (short int *)malloc(numSamples * 4 * sizeof(short));
-
-  if (buffer_16_ar == NULL)
+  if (buffer_16_ar.size() < size_t(numSamples) * 4)
   {
-    std::cout << "Error: stream_a_callback, malloc failed" << std::endl;
-    run_fg = false;
-    return;
+    buffer_16_ar.resize(size_t(numSamples) * 4);
   }
 
   // IIQQxxxx
@@ -837,6 +837,13 @@ unsigned int reset, void *cbContext)
   unsigned int i = 0;
   unsigned int j = 0;
 
+  // A B block larger than any A block seen has no A half to pair with (only
+  // possible before the first A); skip it rather than write past the buffer.
+  if (buffer_16_ar.size() < size_t(numSamples) * 4)
+  {
+    return;
+  }
+
   // xxxxIIQQ
   for (i = 0; i < numSamples; i++)
   {
@@ -862,19 +869,16 @@ unsigned int reset, void *cbContext)
   // write data to file
   if (*capture_fg)
   {
-    saveIqFileLocal->write(reinterpret_cast<char*>(buffer_16_ar), 
+    saveIqFileLocal->write(reinterpret_cast<char*>(buffer_16_ar.data()), 
       sizeof(short) * numSamples * 4);
     
     if (!(*saveIqFileLocal))
     {
       std::cout << "Error: stream_b_callback, not enough samples received" << std::endl;
-      free(buffer_16_ar);
       run_fg = false;
       return;
     }
   }
-
-  free(buffer_16_ar);
 
   // find max for stats
   if (stats_fg)
