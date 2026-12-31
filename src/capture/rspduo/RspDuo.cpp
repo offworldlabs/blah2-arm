@@ -269,8 +269,19 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
   if (device_removed_fg.load())
   {
     std::cerr << "[RspDuo] Receiver removed: exiting so the container restarts" << std::endl;
+    // The SDK's control calls can stall when the service has lost the device
+    // (see retune()), and a teardown that never returns would leave blah2 up
+    // and silent, which is what this exit exists to prevent. Bound it: a
+    // normal teardown takes 1-1.5 s on owl-ded9.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(8));
+      std::cerr << "[RspDuo] Teardown did not finish in 8 s: exiting anyway" << std::endl;
+      _exit(1);
+    }).detach();
     uninitialise_device();
-    std::exit(1);
+    // _exit, not exit: the other threads are still running, and exit() would
+    // run static destructors under them.
+    _exit(1);
   }
 }
 
@@ -1011,6 +1022,17 @@ void RspDuo::initialise_device()
 
 void RspDuo::uninitialise_device()
 {
+  // One teardown per process. Device removal (process()) and SIGTERM
+  // (blah2.cpp's stop thread, through stop()) can both get here; both end the
+  // process once it is done, so a second caller just waits for that.
+  static std::atomic<bool> tearing_down{false};
+  if (tearing_down.exchange(true))
+  {
+    while (true)
+    {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+  }
   device_ready_fg.store(false);
   if ((err = sdrplay_api_Uninit(chosenDevice->dev)) != sdrplay_api_Success)
   {
