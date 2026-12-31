@@ -1,5 +1,7 @@
 #include "RspDuo.h"
+#include "PeakHold.h"
 #include "data/TuningLog.h"
+#include "process/utility/TuneState.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -9,6 +11,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 #include <fstream>
 #include <unordered_map>
 #include <iostream>
@@ -66,7 +69,10 @@ std::atomic<unsigned long> overload_count_b_fg{0};
 
 // global variables
 FILE *file_replay = NULL;
-short *buffer_16_ar = NULL;
+// Interleaved IIQQ samples of one A+B callback pair. Grown once to the
+// largest callback seen and reused, so the SDK's streaming thread never
+// allocates; stream A fills the A half, stream B the B half, then B consumes.
+std::vector<short> buffer_16_ar;
 std::string file;
 short max_a_nr = 0;
 short max_b_nr = 0;
@@ -77,6 +83,8 @@ static const double FULL_SCALE_NR = 32767.0;
 std::atomic<short> peak_hold_a_fg{0};
 std::atomic<short> peak_hold_b_fg{0};
 bool run_fg = true;
+// Set by the event callback when the SDK reports the receiver gone.
+std::atomic<bool> device_removed_fg{false};
 bool stats_fg = true;
 bool *capture_fg;
 std::ofstream* saveIqFileLocal;
@@ -260,6 +268,27 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
     tick++;
     std::this_thread::sleep_for(std::chrono::milliseconds(TICK_MS));
   }
+
+  // With the receiver gone no more samples arrive, but the rest of blah2 would
+  // keep running on nothing until the watchdog restarted the stack. Exit
+  // instead, so the container restarts and reopens the device straight away.
+  if (device_removed_fg.load())
+  {
+    std::cerr << "[RspDuo] Receiver removed: exiting so the container restarts" << std::endl;
+    // The SDK's control calls can stall when the service has lost the device
+    // (see retune()), and a teardown that never returns would leave blah2 up
+    // and silent, which is what this exit exists to prevent. Bound it: a
+    // normal teardown takes 1-1.5 s on owl-ded9.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(8));
+      std::cerr << "[RspDuo] Teardown did not finish in 8 s: exiting anyway" << std::endl;
+      _exit(1);
+    }).detach();
+    uninitialise_device();
+    // _exit, not exit: the other threads are still running, and exit() would
+    // run static destructors under them.
+    _exit(1);
+  }
 }
 
 void RspDuo::send_overload_acks()
@@ -293,6 +322,11 @@ void RspDuo::send_overload_acks()
         ": " << sdrplay_api_GetErrorString(ackErr) << std::endl;
     }
   }
+}
+
+bool RspDuo::ready() const
+{
+  return device_ready_fg.load();
 }
 
 bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
@@ -612,8 +646,11 @@ void RspDuo::get_device()
     exit(1);
   }
 
-  // enable debug logging output
-  if ((err = sdrplay_api_DebugEnable(chosenDevice->dev, sdrplay_api_DbgLvl_Verbose)) != sdrplay_api_Success)
+  // SDRplay API logging, which lands in the host journal: errors only, unless
+  // BLAH2_VERBOSE asks for the API's verbose trace too.
+  const sdrplay_api_DbgLvl_t debugLevel =
+    stats_fg ? sdrplay_api_DbgLvl_Verbose : sdrplay_api_DbgLvl_Error;
+  if ((err = sdrplay_api_DebugEnable(chosenDevice->dev, debugLevel)) != sdrplay_api_Success)
   {
     std::cerr << "Error: Debug enable failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
@@ -779,13 +816,9 @@ unsigned int reset, void *cbContext)
   unsigned int j = 0;
 
   // process stream callback data
-  buffer_16_ar = (short int *)malloc(numSamples * 4 * sizeof(short));
-
-  if (buffer_16_ar == NULL)
+  if (buffer_16_ar.size() < size_t(numSamples) * 4)
   {
-    std::cout << "Error: stream_a_callback, malloc failed" << std::endl;
-    run_fg = false;
-    return;
+    buffer_16_ar.resize(size_t(numSamples) * 4);
   }
 
   // IIQQxxxx
@@ -816,12 +849,7 @@ unsigned int reset, void *cbContext)
   // peak so it accumulates across every callback until get_peak_dbfs() reads
   // and resets it
   {
-    short blockPeak = 0;
-    for (i = 0; i < numSamples; i++)
-    {
-      blockPeak = std::max({blockPeak, (short)std::abs(xi[i]),
-        (short)std::abs(xq[i])});
-    }
+    const short blockPeak = block_peak_magnitude(xi, xq, numSamples);
     short prev = peak_hold_a_fg.load();
     while (blockPeak > prev
       && !peak_hold_a_fg.compare_exchange_weak(prev, blockPeak)) {}
@@ -837,6 +865,13 @@ unsigned int reset, void *cbContext)
   unsigned int i = 0;
   unsigned int j = 0;
 
+  // A B block larger than any A block seen has no A half to pair with (only
+  // possible before the first A); skip it rather than write past the buffer.
+  if (buffer_16_ar.size() < size_t(numSamples) * 4)
+  {
+    return;
+  }
+
   // xxxxIIQQ
   for (i = 0; i < numSamples; i++)
   {
@@ -848,13 +883,17 @@ unsigned int reset, void *cbContext)
     buffer_16_ar[j++] = xq[i];
   }
 
-  // write data to IqData
+  // write data to IqData, unless a retune is under way: those samples
+  // straddle the old and new tunings (see TuneState::retuning)
   buffer1->lock();
   buffer2->lock();
-  for (i = 0; i < numSamples*4; i+=4)
+  if (!g_tuneState.retuning.load())
   {
-    buffer1->push_back({(double)buffer_16_ar[i], (double)buffer_16_ar[i+1]});
-    buffer2->push_back({(double)buffer_16_ar[i+2], (double)buffer_16_ar[i+3]});
+    for (i = 0; i < numSamples*4; i+=4)
+    {
+      buffer1->push_back({(double)buffer_16_ar[i], (double)buffer_16_ar[i+1]});
+      buffer2->push_back({(double)buffer_16_ar[i+2], (double)buffer_16_ar[i+3]});
+    }
   }
   buffer1->unlock();
   buffer2->unlock();
@@ -862,19 +901,16 @@ unsigned int reset, void *cbContext)
   // write data to file
   if (*capture_fg)
   {
-    saveIqFileLocal->write(reinterpret_cast<char*>(buffer_16_ar), 
+    saveIqFileLocal->write(reinterpret_cast<char*>(buffer_16_ar.data()), 
       sizeof(short) * numSamples * 4);
     
     if (!(*saveIqFileLocal))
     {
       std::cout << "Error: stream_b_callback, not enough samples received" << std::endl;
-      free(buffer_16_ar);
       run_fg = false;
       return;
     }
   }
-
-  free(buffer_16_ar);
 
   // find max for stats
   if (stats_fg)
@@ -891,12 +927,7 @@ unsigned int reset, void *cbContext)
   // track peak sample magnitude for the live dBFS readout — see the
   // matching block in stream_a_callback for details
   {
-    short blockPeak = 0;
-    for (i = 0; i < numSamples; i++)
-    {
-      blockPeak = std::max({blockPeak, (short)std::abs(xi[i]),
-        (short)std::abs(xq[i])});
-    }
+    const short blockPeak = block_peak_magnitude(xi, xq, numSamples);
     short prev = peak_hold_b_fg.load();
     while (blockPeak > prev
       && !peak_hold_b_fg.compare_exchange_weak(prev, blockPeak)) {}
@@ -973,7 +1004,11 @@ void *cbContext)
   }
 
   case sdrplay_api_DeviceRemoved:
+    // Only flag it: the callback must not call back into the SDK. The control
+    // loop in process() sees the flag, tears down and exits.
     std::cerr << "[RspDuo] Device removed" << std::endl;
+    device_removed_fg.store(true);
+    run_fg = false;
     break;
 
   default:
@@ -995,6 +1030,17 @@ void RspDuo::initialise_device()
 
 void RspDuo::uninitialise_device()
 {
+  // One teardown per process. Device removal (process()) and SIGTERM
+  // (blah2.cpp's stop thread, through stop()) can both get here; both end the
+  // process once it is done, so a second caller just waits for that.
+  static std::atomic<bool> tearing_down{false};
+  if (tearing_down.exchange(true))
+  {
+    while (true)
+    {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+  }
   device_ready_fg.store(false);
   if ((err = sdrplay_api_Uninit(chosenDevice->dev)) != sdrplay_api_Success)
   {

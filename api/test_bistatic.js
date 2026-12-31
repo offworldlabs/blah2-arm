@@ -88,6 +88,27 @@ function testMissingData() {
   console.log('✓ testMissingData passed');
 }
 
+// A heading of 0 is due north, not a missing heading. `!aircraft.track` treated
+// it as missing, so a northbound aircraft got no Doppler and could be neither
+// matched nor drawn on the truth overlay.
+function testNorthboundHeading() {
+  const rx = {latitude: 37.7644, longitude: -122.3954, altitude: 23};
+  const tx = {latitude: 37.49917, longitude: -121.87222, altitude: 783};
+  const fc = 503000000;
+  const base = {lat: 37.6, lon: -122.1, alt_baro: 5000, gs: 250};
+  const north = bistatic.computeBistaticDoppler({...base, track: 0}, rx, tx, fc);
+  if (north === null) {
+    throw new Error('Expected a Doppler for an aircraft heading due north (track 0)');
+  }
+  const nearlyNorth = bistatic.computeBistaticDoppler({...base, track: 1e-9}, rx, tx, fc);
+  assertAlmostEqual(north, nearlyNorth, 1e-6, 'Track 0 continuous with track just above 0');
+  const noTrack = bistatic.computeBistaticDoppler({...base}, rx, tx, fc);
+  if (noTrack !== null) {
+    throw new Error('Expected null for an aircraft with no track at all');
+  }
+  console.log(`✓ testNorthboundHeading passed (doppler: ${north.toFixed(2)} Hz)`);
+}
+
 function runTests() {
   console.log('Running bistatic calculation tests...\n');
   try {
@@ -97,6 +118,7 @@ function runTests() {
     testBistaticDelay();
     testBistaticDoppler();
     testMissingData();
+    testNorthboundHeading();
     console.log('\nAll tests passed! ✓');
   } catch (e) {
     console.error('\nTest failed:');

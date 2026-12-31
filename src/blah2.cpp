@@ -33,12 +33,15 @@
 #include <chrono>
 #include <sys/time.h>
 #include <signal.h>
+#include <csignal>
 #include <atomic>
 #include <memory>
 #include <iostream>
 #include <cstdlib>
 
 Capture *CAPTURE_POINTER = NULL;
+// Set by signal_callback_handler; acted on by the stop thread in main.
+volatile std::sig_atomic_t STOP_SIGNAL = 0;
 TuneState g_tuneState;
 TuningLog g_tuningLog;
 
@@ -56,6 +59,19 @@ int main(int argc, char **argv)
 {
   // input handling
   signal(SIGTERM, signal_callback_handler);
+  std::thread tStop([] {
+    while (STOP_SIGNAL == 0)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::cout << "Caught signal " << STOP_SIGNAL << std::endl;
+    if (CAPTURE_POINTER != nullptr)
+    {
+      CAPTURE_POINTER->device->kill();
+    }
+    exit(0);
+  });
+  tStop.detach();
   std::string file = getopt_process(argc, argv);
   std::ifstream filePath(file);
   if (!filePath.is_open())
@@ -357,17 +373,20 @@ int main(int argc, char **argv)
           slot->x->push_back(buffer1->pop_front());
           slot->y->push_back(buffer2->pop_front());
         }
-        buffer1->unlock();
-        buffer2->unlock();
-        timing_helper(slot->timingName, slot->timingTime, slot->time, "extract_buffer");
-
         // Latch a live retune against the CPI it applies to rather than
-        // acting on it here, so the change lands in capture order.
+        // acting on it here, so the change lands in capture order. Read under
+        // the buffer locks: the retune clears the rings and raises the latch
+        // under them too, so the latch goes to the first CPI built from
+        // samples taken after the retune. If that CPI's clutter filter fails,
+        // the latch is handed on to the next one (below).
         slot->fcChanged = g_tuneState.fcChanged.exchange(false);
         if (slot->fcChanged)
         {
           slot->fc = g_tuneState.currentFc.load();
         }
+        buffer1->unlock();
+        buffer2->unlock();
+        timing_helper(slot->timingName, slot->timingTime, slot->time, "extract_buffer");
 
         // Here, before the clutter filter overwrites y and ambiguity drains x.
         if (iqCache)
@@ -565,16 +584,11 @@ int main(int argc, char **argv)
   return 0;
 }
 
+// Only async-signal-safe work here: record the signal. The SDK teardown,
+// logging and exit run on an ordinary thread (see main), because calling them
+// from a signal handler can deadlock on a lock the interrupted thread holds.
 void signal_callback_handler(int signum) {
-  std::cout << "Caught signal " << signum << std::endl;
-  if (CAPTURE_POINTER != nullptr)
-  {
-    CAPTURE_POINTER->device->kill();
-  }
-  else
-  {
-    exit(0);
-  }
+  STOP_SIGNAL = signum;
 }
 
 void getopt_print_help()

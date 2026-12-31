@@ -157,13 +157,26 @@ including intermediate states while the tuners moved. Two things for readers:
 - **A `GainEvent` can precede its `Retune` entry.** The callback fires while
   the retune call is still running, and the `Retune` entry is written when the
   call returns. Match them by time, not by order.
+- **No frame mixes the two tunings.** The tuners change while the retune
+  call is still running, so blah2 drops the samples that arrive during the
+  call, and when it returns it also drops those already in its capture
+  buffers. The first frame after a retune holds only samples taken after it.
+  The samples on either side of a retune are not contiguous: the gap is the
+  length of the retune call plus whatever the buffers held (up to one CPI),
+  and the first frame after it is pulled one CPI later still. On owl-ded9 a
+  gain retune put 1.4-1.7 s between frame timestamps, against 0.5 s
+  normally. A failed retune leaves the same gap. Only retunes that change gain
+  have been measured this way; a retune that changes `fc` takes the same path.
 
 **A frame's tuning** is the last `Config` or `Retune` entry at or before the
-frame's sample window, for `fc` and the requested gains, and the last
-`GainEvent` for each tuner, for the measured gains. A gain change takes effect
-on the device whenever the retune lands, often partway through a CPI, so a frame
-whose window contains an entry straddles the change. That is visible from the
-timestamps alone.
+frame's `timestamp` minus one `cpi`, for `fc` and the requested gains, and the
+last `GainEvent` for each tuner before the same point, for the measured gains.
+The rule is exact for retunes. blah2 clears its buffers and takes the `Retune`
+entry's timestamp under the same locks, so the first frame built after a
+retune is pulled at least one CPI after that timestamp, and every frame before
+it was pulled before it. A retune's `GainEvent`s fall in the gap between two
+frames. Only a gain change with no retune around it (AGC, which the fleet
+leaves off) can land inside a frame's sample window.
 
 ## Reading without locks
 

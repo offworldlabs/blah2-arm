@@ -213,6 +213,21 @@ async function testEndpoints() {
   res = await request('GET', '/capture/retune');
   check('superseded rejection does not suppress the current generation',
     res.body === `${revived},97000000,55,56,8`);
+
+  // After an API-only restart blah2 stays up on its live tuning and reports
+  // it as generation 0 (Capture.cpp's retune thread). The status must show
+  // that real tuning, and generation 0 must not look like the ack of the
+  // pending request, which Auto-Calibrate waits for by exact generation.
+  res = await request('POST', '/capture/retune/ack',
+    `0,214000000,25,30,5,${Date.now()}`);
+  check('generation-0 state report accepted', res.status === 200);
+  res = await request('GET', '/capture/retune/status');
+  const report = JSON.parse(res.body);
+  check('status shows the radio\'s real tuning after a state report',
+    report.generation === 0 && report.fc === 214000000
+    && report.gainReductionA === 25 && report.lnaState === 5);
+  check('a state report is not the ack of the pending request',
+    report.generation !== revived);
 }
 
 async function main() {

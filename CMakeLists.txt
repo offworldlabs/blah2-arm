@@ -188,6 +188,21 @@ target_link_libraries(testCentroid PRIVATE
 set_target_properties(testCentroid PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testInterpolate
+  test/unit/process/detection/TestInterpolate.cpp
+  src/process/detection/Interpolate.cpp
+  src/data/Detection.cpp
+  src/data/Map.cpp
+)
+# armadillo is linked only to pick up the vcpkg include path, which is
+# where rapidjson lives; RAPIDJSON_INCLUDE_DIRS is NOTFOUND in this build.
+target_link_libraries(testInterpolate PRIVATE
+  Catch2::Catch2WithMain
+  armadillo
+)
+set_target_properties(testInterpolate PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 add_executable(testDetectionLimits
   test/unit/process/detection/TestDetectionLimits.cpp
   src/process/detection/CfarDetector1D.cpp
@@ -215,6 +230,17 @@ target_link_libraries(testCpiPipeline PRIVATE
 set_target_properties(testCpiPipeline PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testSocket
+  test/unit/process/utility/TestSocket.cpp
+  src/process/utility/Socket.cpp
+)
+target_link_libraries(testSocket PRIVATE
+  Threads::Threads
+  asio::asio
+)
+set_target_properties(testSocket PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 add_executable(testStageOrder
   test/unit/process/clutter/TestStageOrder.cpp
   src/process/clutter/WienerHopf.cpp
@@ -227,6 +253,23 @@ target_link_libraries(testStageOrder PRIVATE
   fftw3_threads
 )
 set_target_properties(testStageOrder PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
+add_executable(testSocketReconnect
+  test/unit/process/utility/TestSocketReconnect.cpp
+  src/process/utility/Socket.cpp
+)
+target_link_libraries(testSocketReconnect PRIVATE
+  Threads::Threads
+  asio::asio
+)
+set_target_properties(testSocketReconnect PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
+add_executable(testPeakHold
+  test/unit/capture/TestPeakHold.cpp
+)
+set_target_properties(testPeakHold PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
 add_executable(testIqData
