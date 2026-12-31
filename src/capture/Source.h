@@ -81,6 +81,11 @@ public:
     int lnaState, bool &fcChanged) { (void)fc; (void)gainReductionA;
     (void)gainReductionB; (void)lnaState; (void)fcChanged; return false; }
 
+  /// @brief Whether the device is open and streaming, so a retune can be
+  /// applied now. Capture waits for this before attempting a pending retune.
+  /// @return Default: true (devices with no start-up window to wait out).
+  virtual bool ready() const { return true; }
+
   /// @brief Read per-tuner RF overload state.
   /// @param overloadA Set to tuner A overload state.
   /// @param overloadB Set to tuner B overload state.
