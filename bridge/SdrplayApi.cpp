@@ -1,19 +1,13 @@
 #include "SdrplayApi.h"
+#include "SdrplayLibrary.h"
 
 #include "sdrplay_api.h"
 
 #include <atomic>
-#include <cerrno>
-#include <cstring>
-#include <dlfcn.h>
 #include <mutex>
-#include <sys/stat.h>
 
 namespace
 {
-
-using sdrplay::kLibraryPath;
-using sdrplay::kServicePath;
 
 /// @brief The library functions the forwarders call.
 struct Functions
@@ -54,12 +48,13 @@ Session session;
 std::string failure;
 
 template <typename T>
-bool resolve(void *library, const char *name, T &function, std::string &detail)
+bool resolve(void *library, const std::string &path, const char *name, T &function,
+  std::string &detail)
 {
-  void *symbol = ::dlsym(library, name);
+  void *symbol = sdrplay::library::symbol(library, name);
   if (symbol == nullptr)
   {
-    detail = std::string("SDRplay API library ") + kLibraryPath + " has no " + name;
+    detail = "SDRplay API library " + path + " has no " + name;
     return false;
   }
   function = reinterpret_cast<T>(symbol);
@@ -97,47 +92,36 @@ namespace sdrplay
 
 Load load(std::string &detail)
 {
-  struct stat info;
-  if (::stat(kLibraryPath, &info) != 0)
-  {
-    detail = std::string("SDRplay API not installed: ") + kLibraryPath + ": "
-      + std::strerror(errno);
-    return Load::Missing;
-  }
-  if (::stat(kServicePath, &info) != 0)
-  {
-    detail = std::string("SDRplay API service not installed: ") + kServicePath + ": "
-      + std::strerror(errno);
-    return Load::Missing;
-  }
+  // The install is checked on every call, so a removed API or (Windows) a
+  // stopped service is reported even after the library was loaded.
+  std::string path;
+  const Load installed = library::check(path, detail);
+  if (installed != Load::Ok)
+    return installed;
 
   std::lock_guard<std::mutex> lock(loadMutex);
   if (loaded.load())
     return Load::Ok;
-  void *library = ::dlopen(kLibraryPath, RTLD_NOW | RTLD_LOCAL);
-  if (library == nullptr)
-  {
-    const char *why = ::dlerror();
-    detail = std::string("cannot load the SDRplay API: ") + (why != nullptr ? why : kLibraryPath);
+  void *opened = library::open(path, detail);
+  if (opened == nullptr)
     return Load::Broken;
-  }
   Functions found;
-  if (!resolve(library, "sdrplay_api_Open", found.open, detail)
-      || !resolve(library, "sdrplay_api_Close", found.close, detail)
-      || !resolve(library, "sdrplay_api_ApiVersion", found.apiVersion, detail)
-      || !resolve(library, "sdrplay_api_LockDeviceApi", found.lockDeviceApi, detail)
-      || !resolve(library, "sdrplay_api_UnlockDeviceApi", found.unlockDeviceApi, detail)
-      || !resolve(library, "sdrplay_api_GetDevices", found.getDevices, detail)
-      || !resolve(library, "sdrplay_api_SelectDevice", found.selectDevice, detail)
-      || !resolve(library, "sdrplay_api_ReleaseDevice", found.releaseDevice, detail)
-      || !resolve(library, "sdrplay_api_GetErrorString", found.getErrorString, detail)
-      || !resolve(library, "sdrplay_api_DebugEnable", found.debugEnable, detail)
-      || !resolve(library, "sdrplay_api_GetDeviceParams", found.getDeviceParams, detail)
-      || !resolve(library, "sdrplay_api_Init", found.init, detail)
-      || !resolve(library, "sdrplay_api_Uninit", found.uninit, detail)
-      || !resolve(library, "sdrplay_api_Update", found.update, detail))
+  if (!resolve(opened, path, "sdrplay_api_Open", found.open, detail)
+      || !resolve(opened, path, "sdrplay_api_Close", found.close, detail)
+      || !resolve(opened, path, "sdrplay_api_ApiVersion", found.apiVersion, detail)
+      || !resolve(opened, path, "sdrplay_api_LockDeviceApi", found.lockDeviceApi, detail)
+      || !resolve(opened, path, "sdrplay_api_UnlockDeviceApi", found.unlockDeviceApi, detail)
+      || !resolve(opened, path, "sdrplay_api_GetDevices", found.getDevices, detail)
+      || !resolve(opened, path, "sdrplay_api_SelectDevice", found.selectDevice, detail)
+      || !resolve(opened, path, "sdrplay_api_ReleaseDevice", found.releaseDevice, detail)
+      || !resolve(opened, path, "sdrplay_api_GetErrorString", found.getErrorString, detail)
+      || !resolve(opened, path, "sdrplay_api_DebugEnable", found.debugEnable, detail)
+      || !resolve(opened, path, "sdrplay_api_GetDeviceParams", found.getDeviceParams, detail)
+      || !resolve(opened, path, "sdrplay_api_Init", found.init, detail)
+      || !resolve(opened, path, "sdrplay_api_Uninit", found.uninit, detail)
+      || !resolve(opened, path, "sdrplay_api_Update", found.update, detail))
   {
-    ::dlclose(library);
+    library::close(opened);
     return Load::Broken;
   }
   api = found;

@@ -63,6 +63,9 @@ std::atomic<bool> overload_b_fg{false};
 // the API repeats an unacknowledged event about every 125 ms.
 std::atomic<unsigned long> overload_count_a_fg{0};
 std::atomic<unsigned long> overload_count_b_fg{0};
+// Monotonic count of samples per channel the driver lost, see
+// count_lost_samples()
+std::atomic<uint64_t> lost_samples_nr{0};
 
 // global variables
 FILE *file_replay = NULL;
@@ -105,7 +108,7 @@ RspDuo::RspDuo(std::string _type, uint32_t _fc,
   uint32_t _fs, std::string _path, bool *_saveIq,
   int _agcSetPoint, int _bandwidthNumber,
   int _gainReductionA, int _gainReductionB, int _lnaState,
-  bool _dabNotch, bool _rfNotch, bool _verbose)
+  bool _dabNotch, bool _rfNotch, bool _verbose, bool _usbBulk)
   : Source(_type, _fc, _fs, _path, _saveIq)
 {
   // runs even if halt() stopped an earlier RspDuo
@@ -138,8 +141,9 @@ RspDuo::RspDuo(std::string _type, uint32_t _fc,
   nDecimation = decimationMap[fs];
   bwType = ifBandwidthMap[fs];
   ifType = ifModeMap[fs];
-  usb_bulk_fg = false;
+  usb_bulk_fg = _usbBulk;
   replay_mode_fg = false;
+  reported_fc_nr = _fc;
   capture_fg = saveIq;
   saveIqFileLocal = &saveIqFile;
   agc_bandwidth_nr = _bandwidthNumber;
@@ -177,6 +181,7 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
 {
   buffer1 = _buffer1;
   buffer2 = _buffer2;
+  uint64_t lost_logged_nr = lost_samples_nr.load();
 
   initialise_device();
 
@@ -223,12 +228,24 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
         fatal();
     }
 
+    // A gain update can take seconds (1.3 to 2.7 s measured on a busy Mac), so
+    // halt() does not wait for the rest of them.
+    if (!run_fg)
+    {
+      return;
+    }
+
     if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_B,
                       sdrplay_api_Update_Tuner_Gr,
                       sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success) {
         std::cerr << "Failed to update Tuner B gain: " << sdrplay_api_GetErrorString(err) << std::endl;
         sdrplay_api_Close();
         fatal();
+    }
+
+    if (!run_fg)
+    {
+      return;
     }
 
     // Same re-stage-then-Update pattern as the gain reduction above, and
@@ -263,9 +280,11 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
 
   device_ready_fg.store(true);
 
-  // control loop: acks overloads every tick, prints stats once a second
+  // control loop: acks overloads every tick, prints stats once a second and
+  // lost samples at most once a minute
   const int TICK_MS = 50;
   int tick = 0;
+  int lost_log_tick = 0;
   while (run_fg)
   {
     send_overload_acks();
@@ -275,6 +294,14 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
         " max_b_nr: " << max_b_nr << std::endl;
       max_a_nr = 0;
       max_b_nr = 0;
+    }
+    const uint64_t lost_nr = lost_samples_nr.load();
+    if (lost_nr != lost_logged_nr && tick >= lost_log_tick)
+    {
+      std::cerr << "[RspDuo] The driver lost " << lost_nr - lost_logged_nr <<
+        " samples per channel, " << lost_nr << " since the start" << std::endl;
+      lost_logged_nr = lost_nr;
+      lost_log_tick = tick + 60000 / TICK_MS;
     }
     tick++;
     std::this_thread::sleep_for(std::chrono::milliseconds(TICK_MS));
@@ -343,7 +370,7 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
 
   std::lock_guard<std::mutex> lock(sdrplay_update_mutex);
 
-  bool changed = (_fc != fc);
+  const bool changed = (_fc != fc);
 
   if (replay_mode_fg)
   {
@@ -359,8 +386,37 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
     return true;
   }
 
-  if (changed)
+  // Which tuners get a gain update. With AGC off the driver takes 1.3 to 2.7 s
+  // for each on macOS, also when the gain is unchanged.
+  // AGC on: both, every time, as the driver moves their gains itself.
+  // AGC off: only a tuner whose gain or LNA state changes, or that an earlier
+  // retune still owes one, and both in one update when they go to the same.
+  // blah2 on the Pi runs this too: with AGC off it leaves out the updates that
+  // would change nothing there as well. The order is the same everywhere.
+  const bool agc = (agc_enable_nr != sdrplay_api_AGC_DISABLE);
+  if (agc || _lnaState != lna_state_nr)
   {
+    gain_due_nr = sdrplay_api_Tuner_Both;
+  }
+  if (_gainReductionA != gain_reduction_nr_a)
+  {
+    gain_due_nr |= sdrplay_api_Tuner_A;
+  }
+  if (_gainReductionB != gain_reduction_nr_b)
+  {
+    gain_due_nr |= sdrplay_api_Tuner_B;
+  }
+
+  if (changed || fc_unsure_fg)
+  {
+    // Any frequency update copies channel A's gain into rxChannelB, and some
+    // (101.6 to 204.64 MHz, 204.64 to 600 MHz) also set tuner B to it
+    // (measured, RSPduo, API 3.15.1). The driver does not say which, so B gets
+    // its own gain again whenever it differs from A's.
+    if (gain_reduction_nr_a != gain_reduction_nr_b)
+    {
+      gain_due_nr |= sdrplay_api_Tuner_B;
+    }
     // rfFreq lives on channel A only; in dual-tuner mode the frequency is
     // shared, so the update targets the device's own tuner selection (Both)
     chParams->tunerParams.rfFreq.rfHz = _fc;
@@ -371,8 +427,10 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
       std::cerr << "[RspDuo] Retune fc failed: " <<
         sdrplay_api_GetErrorString(err) << std::endl;
       chParams->tunerParams.rfFreq.rfHz = fc;
+      fc_unsure_fg = true;
       return false;
     }
+    fc_unsure_fg = false;
     fc = _fc;
   }
 
@@ -380,32 +438,49 @@ bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
   // (see SDRplay API Specification 3.14) — LNA state has no independent
   // update reason of its own. It has no per-tuner control on this device,
   // so the same value is written to both channels.
+  gain_reduction_nr_a = _gainReductionA;
+  gain_reduction_nr_b = _gainReductionB;
+  lna_state_nr = _lnaState;
   deviceParams->rxChannelA->tunerParams.gain.gRdB = _gainReductionA;
   deviceParams->rxChannelA->tunerParams.gain.LNAstate = _lnaState;
   deviceParams->rxChannelB->tunerParams.gain.gRdB = _gainReductionB;
   deviceParams->rxChannelB->tunerParams.gain.LNAstate = _lnaState;
-  if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_A,
-        sdrplay_api_Update_Tuner_Gr,
-        sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
+  // One update for Tuner_Both gives both tuners channel A's gain in the time
+  // of one, so it serves when both go to the same.
+  const bool together = !agc && gain_due_nr == sdrplay_api_Tuner_Both
+    && _gainReductionA == _gainReductionB;
+  for (sdrplay_api_TunerSelectT tuner : {sdrplay_api_Tuner_Both,
+    sdrplay_api_Tuner_A, sdrplay_api_Tuner_B})
   {
-    std::cerr << "[RspDuo] Retune Tuner A gain failed: " <<
-      sdrplay_api_GetErrorString(err) << std::endl;
-    return false;
+    if (!(gain_due_nr & tuner) || (tuner == sdrplay_api_Tuner_Both && !together))
+    {
+      continue;
+    }
+    // halted, see process()
+    if (!run_fg)
+    {
+      return false;
+    }
+    if ((err = sdrplay_api_Update(chosenDevice->dev, tuner,
+          sdrplay_api_Update_Tuner_Gr,
+          sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
+    {
+      std::cerr << "[RspDuo] Retune Tuner " <<
+        (together ? "A and B" : tuner == sdrplay_api_Tuner_A ? "A" : "B") <<
+        " gain failed: " << sdrplay_api_GetErrorString(err) << std::endl;
+      return false;
+    }
+    gain_due_nr &= ~tuner;
   }
-  if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_B,
-        sdrplay_api_Update_Tuner_Gr,
-        sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
-  {
-    std::cerr << "[RspDuo] Retune Tuner B gain failed: " <<
-      sdrplay_api_GetErrorString(err) << std::endl;
-    return false;
-  }
-  gain_reduction_nr_a = _gainReductionA;
-  gain_reduction_nr_b = _gainReductionB;
-  lna_state_nr = _lnaState;
 
-  fcChanged = changed;
+  fcChanged = (fc != reported_fc_nr);
+  reported_fc_nr = fc;
   return true;
+}
+
+uint32_t RspDuo::get_fc() const
+{
+  return fc;
 }
 
 bool RspDuo::get_overload(bool &overloadA, bool &overloadB)
@@ -420,6 +495,16 @@ bool RspDuo::get_overload_counts(unsigned long &countA, unsigned long &countB)
   countA = overload_count_a_fg.load();
   countB = overload_count_b_fg.load();
   return true;
+}
+
+uint64_t RspDuo::get_lost_samples() const
+{
+  return lost_samples_nr.load();
+}
+
+bool RspDuo::is_ready() const
+{
+  return device_ready_fg.load();
 }
 
 void RspDuo::replay(IqData *_buffer1, IqData *_buffer2, std::string _file, bool _loop)
@@ -790,6 +875,58 @@ void RspDuo::set_device_parameters()
   return;
 }
 
+void RspDuo::count_lost_samples(uint32_t firstSampleNum, uint32_t numSamples,
+  bool reset)
+{
+  // The driver numbers every sample, lost ones too (after decimation, in 32
+  // bits), so the number running ahead of the samples delivered is the loss.
+  //
+  // A leap of half a second or more counts only once a second of samples has
+  // followed it. The driver hands samples over through a ring of 4096 blocks
+  // of 252, 0.52 s at 2 MS/s. When this process falls a whole ring behind, it
+  // reads blocks that have been written over and the number leaps forward by a
+  // ring; as it catches up, it reads older blocks again and the number falls
+  // back. Measured on macOS under load, in both USB modes: most leaps that are
+  // taken back last under 150 ms, a few about a second.
+  if (reset || !counter.started)
+  {
+    counter = SampleCounter();
+    counter.started = true;
+  }
+  else
+  {
+    const int64_t step = static_cast<int32_t>(firstSampleNum - counter.next);
+    const int64_t leap = fs / 2;
+    counter.ahead += step;
+    if (step >= leap)
+    {
+      counter.leaps.push_back({step, counter.delivered});
+    }
+    else if (step <= -leap && !counter.leaps.empty())
+    {
+      counter.leaps.pop_back();
+    }
+  }
+  counter.next = firstSampleNum + numSamples;
+  counter.delivered += numSamples;
+
+  while (!counter.leaps.empty()
+    && counter.delivered - counter.leaps.front().second > fs)
+  {
+    counter.leaps.erase(counter.leaps.begin());
+  }
+  int64_t lost = counter.ahead;
+  for (const auto &leap : counter.leaps)
+  {
+    lost -= leap.first;
+  }
+  if (lost > counter.counted)
+  {
+    lost_samples_nr.fetch_add(lost - counter.counted);
+    counter.counted = lost;
+  }
+}
+
 void RspDuo::stream_a_callback(short *xi, short *xq, 
 sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, 
 unsigned int reset, void *cbContext)
@@ -867,6 +1004,9 @@ unsigned int reset, void *cbContext)
     buffer_16_ar[j++] = xq[i];
   }
 
+  // first, so the loss is known by the time the samples after it are
+  count_lost_samples(params->firstSampleNum, numSamples, reset != 0);
+
   // write data to IqData
   buffer1->lock();
   buffer2->lock();
@@ -933,16 +1073,25 @@ void *cbContext)
   switch (eventId)
   {
   case sdrplay_api_GainChange:
-    std::cerr << "[RspDuo] Gain change, tuner=" << tuner_str << " ";
+    std::cerr << "[RspDuo] Gain change, tuner=" <<
+      (tuner == sdrplay_api_Tuner_Both ? "sdrplay_api_Tuner_Both" : tuner_str) << " ";
     std::cerr << "gRdB=" << params->gainParams.gRdB << " ";
     std::cerr << "lnaGRdB=" << params->gainParams.lnaGRdB << " ";
     std::cerr << "systemGain=" << params->gainParams.currGain << std::endl;
-    g_tuningLog.add_gain_event(
-      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count()),
-      tuner == sdrplay_api_Tuner_A ? 1 : 2,
-      params->gainParams.gRdB, params->gainParams.lnaGRdB,
-      params->gainParams.currGain);
+    // An update for sdrplay_api_Tuner_Both reports once, for both tuners.
+    for (sdrplay_api_TunerSelectT one : {sdrplay_api_Tuner_A, sdrplay_api_Tuner_B})
+    {
+      if (!(tuner & one))
+      {
+        continue;
+      }
+      g_tuningLog.add_gain_event(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count()),
+        one == sdrplay_api_Tuner_A ? 1 : 2,
+        params->gainParams.gRdB, params->gainParams.lnaGRdB,
+        params->gainParams.currGain);
+    }
     break;
 
   case sdrplay_api_PowerOverloadChange:
@@ -1003,7 +1152,9 @@ void *cbContext)
 
 void RspDuo::initialise_device()
 {
-  if ((err = sdrplay_api_Init(chosenDevice->dev, &cbFns, NULL)) != sdrplay_api_Success)
+  counter = SampleCounter();
+  // the callbacks get this back as their cbContext
+  if ((err = sdrplay_api_Init(chosenDevice->dev, &cbFns, this)) != sdrplay_api_Success)
   {
     std::cerr << "Error: sdrplay_api_Init failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;

@@ -111,6 +111,7 @@ target_link_libraries(blah2_replay PRIVATE
 add_library(iqstream STATIC
   src/capture/network/IqStream.cpp
   src/capture/network/IqStreamServer.cpp
+  src/capture/network/Socket.cpp
 )
 target_link_libraries(iqstream PUBLIC
   Threads::Threads

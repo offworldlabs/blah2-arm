@@ -1,0 +1,205 @@
+name: build-bridge
+
+on:
+  pull_request:
+    paths:
+      - "bridge/**"
+      - "tools/iq-standin/**"
+      - "tools/iq-stream-probe.py"
+      - "cmake/**"
+      - "src/capture/network/**"
+      - "src/capture/rspduo/**"
+      - "src/capture/Source.*"
+      - "src/data/IqData.*"
+      - "src/data/TuningLog.*"
+      - "lib/sdrplay-3.15.2/**"
+      - ".github/workflows/build-bridge.yml"
+  push:
+    branches: ["**"]
+    paths:
+      - "bridge/**"
+      - "tools/iq-standin/**"
+      - "tools/iq-stream-probe.py"
+      - "cmake/**"
+      - "src/capture/network/**"
+      - "src/capture/rspduo/**"
+      - "src/capture/Source.*"
+      - "src/data/IqData.*"
+      - "src/data/TuningLog.*"
+      - "lib/sdrplay-3.15.2/**"
+      - ".github/workflows/build-bridge.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-bridge-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    name: bridge (macos-15, universal)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record tool versions (cmake, ninja, python)
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          { cmake --version | sed -n 1p; python3 --version; clang --version | sed -n 1p; } | tee "$RUNNER_TEMP/logs/tools.log"
+
+      - name: Bridge builds universal and testBridgeStream passes
+        run: bridge/macos/build.sh --test "$RUNNER_TEMP/bridge" 2>&1 | tee "$RUNNER_TEMP/logs/bridge-build.log"
+
+      - name: Bridge binary holds both arm64 and x86_64
+        run: |
+          archs=$(lipo -archs "$RUNNER_TEMP/bridge/retina-sdr-bridge")
+          echo "archs: $archs" | tee "$RUNNER_TEMP/logs/bridge-lipo.log"
+          for arch in arm64 x86_64; do
+            echo "$archs" | grep -qw "$arch" || { echo "missing $arch"; exit 1; }
+          done
+
+      - name: Stand-in builds
+        run: |
+          cmake -S tools/iq-standin -B "$RUNNER_TEMP/standin" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/standin" --parallel
+
+      - name: Stand-in streams DATA at the HELLO's fs and fc, SIGTERM stops it with state stopped and exit 0
+        run: |
+          python3 tools/iq-stream-probe.py --port 18490 --expect data --spawn --stop sigterm -- \
+            "$RUNNER_TEMP/standin/retina-iq-standin" --listen 127.0.0.1:18490 2>&1 | tee "$RUNNER_TEMP/logs/smoke-standin-sigterm.log"
+
+      - name: Bridge answers ERROR api-missing without the SDRplay API, SIGTERM stops it with state stopped and exit 0
+        run: |
+          python3 tools/iq-stream-probe.py --port 18491 --expect error:2 --spawn --stop sigterm -- \
+            "$RUNNER_TEMP/bridge/retina-sdr-bridge" --listen 127.0.0.1:18491 2>&1 | tee "$RUNNER_TEMP/logs/smoke-bridge-sigterm.log"
+
+      - name: Bridge stops with state stopped and exit 0 when its stdin closes
+        run: |
+          python3 tools/iq-stream-probe.py --port 18492 --expect error:2 --spawn --stop stdin-eof -- \
+            "$RUNNER_TEMP/bridge/retina-sdr-bridge" --listen 127.0.0.1:18492 --stop-on-stdin-eof 2>&1 | tee "$RUNNER_TEMP/logs/smoke-bridge-stdin-eof.log"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-macos-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  windows:
+    name: bridge (windows-2025, x64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      LLVM_MINGW_VERSION: "20261215"
+      LLVM_MINGW_SHA256: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: llvm-mingw zip matches its pinned SHA-256 and is put on PATH
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $v = $env:LLVM_MINGW_VERSION
+          $zip = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -OutFile $zip `
+            -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$v/llvm-mingw-$v-ucrt-x86_64.zip"
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:LLVM_MINGW_SHA256) { throw "llvm-mingw SHA-256 mismatch: $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $bin = Join-Path $env:RUNNER_TEMP "llvm-mingw-$v-ucrt-x86_64/bin"
+          if (-not (Test-Path (Join-Path $bin 'x86_64-w64-mingw32-clang++.exe'))) { throw "no compiler in $bin" }
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'logs') | Out-Null
+          "sha256 $actual llvm-mingw-$v-ucrt-x86_64.zip" | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'logs/toolchain.log')
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
+      - name: Record tool versions (cmake, ninja, python, clang)
+        run: |
+          { cmake --version | sed -n 1p; ninja --version; python --version; x86_64-w64-mingw32-clang++ --version | sed -n 1p; } | tee -a "$RUNNER_TEMP/logs/tools.log"
+
+      - name: Bridge cross-builds for x64 and testBridgeStream passes
+        run: |
+          {
+            cmake -S bridge/windows -B build-bridge -G Ninja -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE//\\//}/cmake/llvm-mingw-x86_64.cmake" -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-bridge
+            ctest --test-dir build-bridge --output-on-failure
+          } 2>&1 | tee "$RUNNER_TEMP/logs/bridge-build.log"
+
+      - name: Stand-in cross-builds for x64
+        run: |
+          {
+            cmake -S tools/iq-standin -B build-standin -G Ninja -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE//\\//}/cmake/llvm-mingw-x86_64.cmake" -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-standin
+          } 2>&1 | tee "$RUNNER_TEMP/logs/standin-build.log"
+
+      - name: The three exes are AMD64 PE files importing only Windows system DLLs and the UCRT
+        run: |
+          allow='^(api-ms-win-crt-.*\.dll|kernel32\.dll|advapi32\.dll|ws2_32\.dll|user32\.dll|shell32\.dll|ole32\.dll|oleaut32\.dll|bcrypt\.dll|ntdll\.dll|ucrtbase\.dll)$'
+          {
+            rc=0
+            for exe in build-bridge/retina-sdr-bridge.exe build-bridge/testBridgeStream.exe build-standin/retina-iq-standin.exe; do
+              machine=$(llvm-readobj --file-headers "$exe" | tr -d '\r' | awk '/Machine:/{print $2; exit}')
+              imports=$(llvm-objdump -p "$exe" | tr -d '\r' | awk '/DLL Name:/{print $3}')
+              echo "$exe: $machine"
+              [ "$machine" = IMAGE_FILE_MACHINE_AMD64 ] || { echo "FAIL: $exe is not AMD64"; rc=1; }
+              [ -n "$imports" ] || { echo "FAIL: $exe has no import table"; rc=1; }
+              for dll in $imports; do
+                echo "  $dll"
+                echo "$dll" | grep -Eiq "$allow" || { echo "FAIL: $exe imports $dll"; rc=1; }
+              done
+            done
+            exit "$rc"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/pe-check.log"
+
+      - name: Stand-in streams DATA at the HELLO's fs and fc, closing stdin stops it with state stopped and exit 0 (no console window)
+        run: |
+          python tools/iq-stream-probe.py --port 18490 --expect data --spawn --stop stdin-eof --no-window -- \
+            build-standin/retina-iq-standin.exe --listen 127.0.0.1:18490 --stop-on-stdin-eof 2>&1 | tee "$RUNNER_TEMP/logs/smoke-standin-stdin-eof.log"
+
+      - name: Stand-in stops with state stopped and exit 0 on CTRL_BREAK
+        run: |
+          python tools/iq-stream-probe.py --port 18491 --expect data --spawn --stop ctrl-break -- \
+            build-standin/retina-iq-standin.exe --listen 127.0.0.1:18491 2>&1 | tee "$RUNNER_TEMP/logs/smoke-standin-ctrl-break.log"
+
+      - name: Bridge answers ERROR api-missing without the SDRplay API, closing stdin stops it with state stopped and exit 0 (no console window)
+        run: |
+          python tools/iq-stream-probe.py --port 18492 --expect error:2 --spawn --stop stdin-eof --no-window -- \
+            build-bridge/retina-sdr-bridge.exe --listen 127.0.0.1:18492 --stop-on-stdin-eof 2>&1 | tee "$RUNNER_TEMP/logs/smoke-bridge-stdin-eof.log"
+
+      - name: Bridge stops with state stopped and exit 0 on CTRL_BREAK
+        run: |
+          python tools/iq-stream-probe.py --port 18493 --expect error:2 --spawn --stop ctrl-break -- \
+            build-bridge/retina-sdr-bridge.exe --listen 127.0.0.1:18493 2>&1 | tee "$RUNNER_TEMP/logs/smoke-bridge-ctrl-break.log"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-windows-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload the Windows exes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-windows-exes
+          path: |
+            build-bridge/retina-sdr-bridge.exe
+            build-standin/retina-iq-standin.exe
+          retention-days: 14
+          if-no-files-found: error

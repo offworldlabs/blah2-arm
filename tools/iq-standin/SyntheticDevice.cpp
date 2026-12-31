@@ -13,6 +13,11 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
+/// @brief Longest sleep before the clock is read again. Whole milliseconds:
+/// on Windows libc++ cuts a timed wait down to them, so waiting until the
+/// next block, under 1 ms away, would not sleep at all and keep a core busy.
+constexpr std::chrono::milliseconds kSleep{4};
+
 /// @brief Late by more than this, the device says once that it cannot keep up.
 constexpr std::chrono::milliseconds kLateLog{100};
 
@@ -53,8 +58,8 @@ void log_line(const std::string &line)
 
 } // namespace
 
-SyntheticDevice::SyntheticDevice(const SceneSettings &_settings)
-  : settings(_settings)
+SyntheticDevice::SyntheticDevice(const SceneSettings &_settings, bool _repeatSecond)
+  : settings(_settings), repeatSecond(_repeatSecond)
 {
 }
 
@@ -91,18 +96,33 @@ uint32_t SyntheticDevice::run(IqData *buffer1, IqData *buffer2, std::string &det
 {
   (void)detail;
   const uint32_t fs = rate.load();
-  // About 1 ms a block, well under the server's 5 ms drain interval, so
-  // frames go out evenly and arrival jitter stays low.
+  // About 1 ms a block; those that came due during a sleep follow at once.
   const uint32_t block = std::max<uint32_t>(1, fs / 1000);
   std::vector<std::complex<double>> reference(block);
   std::vector<std::complex<double>> surveillance(block);
+  std::vector<std::complex<float>> secondA(repeatSecond ? fs : 0);
+  std::vector<std::complex<float>> secondB(secondA.size());
+  for (uint32_t done = 0; done < secondA.size();)
+  {
+    const uint32_t n = std::min(block, fs - done);
+    scene->generate(reference.data(), surveillance.data(), n);
+    std::copy_n(reference.begin(), n, secondA.begin() + done);
+    std::copy_n(surveillance.begin(), n, secondB.begin() + done);
+    done += n;
+  }
   Clock::time_point start = Clock::now();
   uint64_t generated = 0;
   bool reportedLate = false;
 
   for (;;)
   {
-    scene->generate(reference.data(), surveillance.data(), block);
+    if (!repeatSecond)
+      scene->generate(reference.data(), surveillance.data(), block);
+    for (uint32_t i = 0; i < block && repeatSecond; i++)
+    {
+      reference[i] = secondA[(generated + i) % fs];
+      surveillance[i] = secondB[(generated + i) % fs];
+    }
     generated += block;
     double blockPeakA = 0.0;
     double blockPeakB = 0.0;
@@ -118,7 +138,9 @@ uint32_t SyntheticDevice::run(IqData *buffer1, IqData *buffer2, std::string &det
     const Clock::time_point due = start + duration_of(generated, fs);
     {
       std::unique_lock<std::mutex> lock(stopMutex);
-      if (stopSignal.wait_until(lock, due, [this]() { return stopping; }))
+      while (!stopping && Clock::now() < due)
+        stopSignal.wait_for(lock, kSleep);
+      if (stopping)
         return 0;
     }
     const Clock::duration late = Clock::now() - due;

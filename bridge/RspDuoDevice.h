@@ -61,6 +61,9 @@ public:
   /// taken it yet.
   void stop() override;
 
+  /// @brief RspDuo::is_ready().
+  bool ready() const override { return radio && radio->is_ready(); }
+
   /// @brief RspDuo::retune() while run() is active.
   bool retune(uint32_t fc, int gainReductionA, int gainReductionB,
     int lnaState) override;
@@ -68,11 +71,12 @@ public:
   /// @brief The HELLO's fs.
   uint32_t fs() const override { return runningFs.load(); }
 
-  /// @brief The HELLO's fc, or the last one retune() applied.
+  /// @brief The HELLO's fc, or the last one retune() applied, also when it
+  /// then failed on a gain.
   uint32_t fc() const override { return runningFc.load(); }
 
-  /// @brief RspDuo's overload state, onset counts since open(), and peak
-  /// level since the previous call.
+  /// @brief RspDuo's overload state, onset counts and lost samples since
+  /// open(), and peak level since the previous call.
   iqstream::DeviceStatus status() override;
 
 private:
@@ -106,10 +110,11 @@ private:
   std::atomic<uint32_t> runningFs{0};
   std::atomic<uint32_t> runningFc{0};
 
-  /// @brief RspDuo's onset counts when this session opened (RspDuo counts
-  /// from process start).
+  /// @brief RspDuo's onset counts and lost samples when this session opened
+  /// (RspDuo counts from process start).
   unsigned long overloadBaseA = 0;
   unsigned long overloadBaseB = 0;
+  uint64_t lostBase = 0;
 };
 
 #endif
