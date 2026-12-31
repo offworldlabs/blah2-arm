@@ -82,6 +82,8 @@ static const double FULL_SCALE_NR = 32767.0;
 std::atomic<short> peak_hold_a_fg{0};
 std::atomic<short> peak_hold_b_fg{0};
 bool run_fg = true;
+// Set by the event callback when the SDK reports the receiver gone.
+std::atomic<bool> device_removed_fg{false};
 bool stats_fg = true;
 bool *capture_fg;
 std::ofstream* saveIqFileLocal;
@@ -264,6 +266,27 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
     }
     tick++;
     std::this_thread::sleep_for(std::chrono::milliseconds(TICK_MS));
+  }
+
+  // With the receiver gone no more samples arrive, but the rest of blah2 would
+  // keep running on nothing until the watchdog restarted the stack. Exit
+  // instead, so the container restarts and reopens the device straight away.
+  if (device_removed_fg.load())
+  {
+    std::cerr << "[RspDuo] Receiver removed: exiting so the container restarts" << std::endl;
+    // The SDK's control calls can stall when the service has lost the device
+    // (see retune()), and a teardown that never returns would leave blah2 up
+    // and silent, which is what this exit exists to prevent. Bound it: a
+    // normal teardown takes 1-1.5 s on owl-ded9.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(8));
+      std::cerr << "[RspDuo] Teardown did not finish in 8 s: exiting anyway" << std::endl;
+      _exit(1);
+    }).detach();
+    uninitialise_device();
+    // _exit, not exit: the other threads are still running, and exit() would
+    // run static destructors under them.
+    _exit(1);
   }
 }
 
@@ -985,7 +1008,11 @@ void *cbContext)
   }
 
   case sdrplay_api_DeviceRemoved:
+    // Only flag it: the callback must not call back into the SDK. The control
+    // loop in process() sees the flag, tears down and exits.
     std::cerr << "[RspDuo] Device removed" << std::endl;
+    device_removed_fg.store(true);
+    run_fg = false;
     break;
 
   default:
@@ -1007,6 +1034,17 @@ void RspDuo::initialise_device()
 
 void RspDuo::uninitialise_device()
 {
+  // One teardown per process. Device removal (process()) and SIGTERM
+  // (blah2.cpp's stop thread, through stop()) can both get here; both end the
+  // process once it is done, so a second caller just waits for that.
+  static std::atomic<bool> tearing_down{false};
+  if (tearing_down.exchange(true))
+  {
+    while (true)
+    {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+  }
   device_ready_fg.store(false);
   if ((err = sdrplay_api_Uninit(chosenDevice->dev)) != sdrplay_api_Success)
   {
