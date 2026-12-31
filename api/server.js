@@ -235,6 +235,11 @@ app.post('/capture/retune/ack', express.text(), (req, res) => {
       appliedAt: parts[5],
       receivedAt: Date.now(),
     };
+    // The ack is the radio's real tuning, so the ADS-B Doppler calc follows
+    // it, not the config this API booted with. That matters after an
+    // API-only restart: blah2 stays up on its live-retuned fc and reports it
+    // as generation 0 (see Capture.cpp's retune thread).
+    config.capture.fc = parts[1];
   }
   res.json({});
 });

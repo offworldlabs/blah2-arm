@@ -44,6 +44,15 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
         + std::to_string(port_capture));
       httplib::Result res = cli.Get("/capture");
 
+      // No answer (the API is restarting or down) leaves res null, and
+      // reading it crashed blah2 on every API restart. Keep the current state
+      // until the API answers again, as the retune thread below already does.
+      if (!res || res->status != 200)
+      {
+        sleep(1);
+        continue;
+      }
+
       // if capture status changed
       if ((res->body == "true") != saveIq)
       {
@@ -70,6 +79,11 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
     unsigned long lastOverloadCountB = 0;
     bool overloadReported = false;
     auto lastRfStatusPost = std::chrono::steady_clock::now();
+    // the tuning of the last live retune that succeeded, reported back if the
+    // API's generation goes backwards (see below)
+    bool haveApplied = false;
+    unsigned int appliedFc = 0;
+    int appliedGainA = 0, appliedGainB = 0, appliedLnaState = 0;
 
     while (true)
     {
@@ -83,9 +97,44 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
         long generation = 0;
         unsigned int newFc = 0;
         int newGainA = 0, newGainB = 0, newLnaState = 0;
-        if (sscanf(res->body.c_str(), "%ld,%u,%d,%d,%d",
-              &generation, &newFc, &newGainA, &newGainB, &newLnaState) == 5
-            && generation > 0 && generation > lastAppliedRetuneGeneration)
+        const bool parsed = sscanf(res->body.c_str(), "%ld,%u,%d,%d,%d",
+          &generation, &newFc, &newGainA, &newGainB, &newLnaState) == 5;
+
+        // blah2-api keeps its generation counter in memory and starts again
+        // from 0 when it restarts, while blah2 now outlives it and remembers
+        // the generation it last applied. Without this, every request up to
+        // that number would be skipped as already applied. It also goes back
+        // to 0 when the API stops offering a generation blah2 gave up on;
+        // resetting then is harmless, as that generation is never offered
+        // again. The radio's real tuning is reported as generation 0, which
+        // no requester mistakes for the ack of its own request, so the API
+        // learns what the radio is on. Known gap: a restarted API that
+        // reaches exactly the old generation before this thread polls is
+        // not detected.
+        if (parsed && generation < lastAppliedRetuneGeneration)
+        {
+          std::cerr << "[Capture] blah2-api retune generation went back from "
+            << lastAppliedRetuneGeneration << " to " << generation
+            << " (API restarted, or a retune was given up): re-syncing"
+            << std::endl;
+          lastAppliedRetuneGeneration = 0;
+          attemptedRetuneGeneration = 0;
+          retuneAttempts = 0;
+          if (haveApplied)
+          {
+            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count();
+            cli.Post("/capture/retune/ack", "0,"
+              + std::to_string(appliedFc) + ","
+              + std::to_string(appliedGainA) + ","
+              + std::to_string(appliedGainB) + ","
+              + std::to_string(appliedLnaState) + ","
+              + std::to_string(now), "text/plain");
+          }
+        }
+
+        if (parsed && generation > 0
+            && generation > lastAppliedRetuneGeneration)
         {
           if (generation != attemptedRetuneGeneration)
           {
@@ -100,6 +149,11 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
             lastAppliedRetuneGeneration = generation;
             retuneAttempts = 0;
             fc = newFc;
+            haveApplied = true;
+            appliedFc = newFc;
+            appliedGainA = newGainA;
+            appliedGainB = newGainB;
+            appliedLnaState = newLnaState;
             if (fcChanged)
             {
               g_tuneState.currentFc.store(newFc);
