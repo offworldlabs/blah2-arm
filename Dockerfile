@@ -166,7 +166,10 @@ WORKDIR /blah2/bin
 # Minimal image with only the binary and runtime libraries
 # For full build environment: docker build --target blah2 -t blah2:dev .
 # =============================================================================
-FROM debian:bookworm-slim as runtime
+# Pinned, tag and digest: glibc 2.36-9+deb12u15 (bookworm-slim from 2026-12-18 on) makes the
+# SDRplay client lose ~90% of the RSPduo's samples. Move the pin only after checking the
+# newer base on an RSPduo node; see docs/runtime-base-image.md.
+FROM debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e as runtime
 LABEL maintainer="Jehan <jehan.azad@gmail.com>"
 LABEL org.opencontainers.image.source https://github.com/30hours/blah2
 
@@ -179,6 +182,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Fail the build if anything above moved glibc off the pinned release (an apt dependency could).
+RUN /lib/$(uname -m)-linux-gnu/libc.so.6 | head -1 | grep -q "2.36-9+deb12u14" \
+    || { echo "runtime glibc is not 2.36-9+deb12u14: see docs/runtime-base-image.md"; exit 1; }
 
 # Copy SIMD-optimized FFTW libraries from build stage
 COPY --from=blah2_env /usr/local/lib/libfftw3.so* /usr/local/lib/
