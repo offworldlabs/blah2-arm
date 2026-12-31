@@ -25,8 +25,23 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm  # Native ARM runner - no QEMU emulation!
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}  # Native runners - no QEMU emulation!
     permissions: { contents: read, packages: write }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+            elf: x86-64
+            cache: cache-amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+            elf: aarch64
+            cache: cache
 
     steps:
       - uses: actions/checkout@v4
@@ -44,43 +59,15 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
           push: false
           load: true
           tags: blah2:${{ inputs.tag }}
-          cache-from: type=registry,ref=ghcr.io/offworldlabs/blah2:cache
-          cache-to: type=registry,ref=ghcr.io/offworldlabs/blah2:cache,mode=max
+          cache-from: type=registry,ref=ghcr.io/offworldlabs/blah2:${{ matrix.cache }}
+          cache-to: type=registry,ref=ghcr.io/offworldlabs/blah2:${{ matrix.cache }},mode=max
           labels: |
             org.opencontainers.image.source=${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-
-      - name: Export image to tarball
-        run: docker save blah2:${{ inputs.tag }} -o /tmp/blah2.tar
-
-      - name: Upload image artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: blah2-image
-          path: /tmp/blah2.tar
-          retention-days: 1
-
-  test:
-    needs: build
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download blah2 image
-        uses: actions/download-artifact@v4
-        with:
-          name: blah2-image
-          path: /tmp
-
-      - name: Load image
-        run: |
-          docker load -i /tmp/blah2.tar
-          echo "Loaded images:"
-          docker images | grep ${{ inputs.tag }}
 
       # The unit tests now run inside the build stage (see Dockerfile), which is
       # the only image that contains them. A failing test fails the build job,
@@ -101,31 +88,100 @@ jobs:
         run: |
           SIZE=$(docker image inspect blah2:${{ inputs.tag }} --format='{{.Size}}' | awk '{printf "%.0f", $1/1024/1024}')
           echo "blah2 image size: ${SIZE}MB"
-          if [ $SIZE -gt 2048 ]; then
+          if [ "$SIZE" -gt 2048 ]; then
             echo "WARNING: Image size (${SIZE}MB) exceeds 2GB"
           fi
 
-  publish:
-    needs: test
+      - name: Runtime image carries the SDRplay API for its arch
+        env:
+          TAG: ${{ inputs.tag }}
+          ELF: ${{ matrix.elf }}
+        run: |
+          docker run --rm "blah2:$TAG" sh -c 'test -f /usr/local/lib/libsdrplay_api.so.3.15 && test "$(readlink /usr/local/lib/libsdrplay_api.so.3)" = libsdrplay_api.so.3.15 && test -x /usr/local/bin/sdrplay_apiService && ! ldd /usr/local/bin/sdrplay_apiService | grep -q "not found" && ! ldd /usr/local/lib/libsdrplay_api.so.3.15 | grep -q "not found"'
+          cid=$(docker create "blah2:$TAG")
+          docker cp "$cid:/usr/local/lib/libsdrplay_api.so.3.15" "$RUNNER_TEMP/libsdrplay_api.so.3.15"
+          docker cp "$cid:/usr/local/bin/sdrplay_apiService" "$RUNNER_TEMP/sdrplay_apiService"
+          docker rm "$cid"
+          for f in libsdrplay_api.so.3.15 sdrplay_apiService; do
+            file "$RUNNER_TEMP/$f"
+            file "$RUNNER_TEMP/$f" | grep -q "$ELF"
+          done
+
+      - name: wait-for-rspduo.sh waits without an RSPduo and returns with one
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/usb-none" "$RUNNER_TEMP/usb-rspduo/1-1"
+          echo 1df7 > "$RUNNER_TEMP/usb-rspduo/1-1/idVendor"
+          docker run --rm -v "$RUNNER_TEMP/usb-rspduo:/fake:ro" -e USB_SYSFS_ROOT=/fake "blah2:$TAG" timeout 10 /opt/blah2/wait-for-rspduo.sh
+          rc=0
+          out=$(docker run --rm -v "$RUNNER_TEMP/usb-none:/fake:ro" -e USB_SYSFS_ROOT=/fake "blah2:$TAG" timeout 5 /opt/blah2/wait-for-rspduo.sh 2>&1) || rc=$?
+          echo "$out"
+          test "$rc" -eq 124
+          echo "$out" | grep -q 'no RSPduo found on USB (vendor 1df7), waiting'
+
+      - name: Push blah2 by digest
+        id: push
+        if: ${{ inputs.publish == 'true' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          cache-from: type=registry,ref=ghcr.io/offworldlabs/blah2:${{ matrix.cache }}
+          labels: |
+            org.opencontainers.image.source=${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=ghcr.io/offworldlabs/blah2,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        if: ${{ inputs.publish == 'true' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: ${{ inputs.publish == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-blah2-core-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
     if: ${{ inputs.publish == 'true' }}
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
+    runs-on: ubuntu-24.04
     permissions: { contents: read, packages: write }
 
     steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-blah2-core-*
+          merge-multiple: true
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: blah2-image
-          path: /tmp
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Load and push blah2
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
         run: |
-          docker load -i /tmp/blah2.tar
-          docker tag blah2:${{ inputs.tag }} ghcr.io/offworldlabs/blah2:${{ inputs.tag }}
-          docker push ghcr.io/offworldlabs/blah2:${{ inputs.tag }}
+          sources=()
+          for digest in *; do
+            sources+=("ghcr.io/offworldlabs/blah2@sha256:${digest}")
+          done
+          docker buildx imagetools create -t ghcr.io/offworldlabs/blah2:${{ inputs.tag }} "${sources[@]}"
+
+      - name: Inspect image
+        run: docker buildx imagetools inspect ghcr.io/offworldlabs/blah2:${{ inputs.tag }}

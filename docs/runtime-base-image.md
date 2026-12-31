@@ -33,6 +33,10 @@ over shared memory. The host on the nodes tested runs Raspberry Pi OS glibc
 
 The last two rows swap only the base layer, so the base decides it, not the binary.
 
+On a Linux desktop node the SDRplay service runs from this image too, so it always has the
+client's glibc. retina-spectrum is a client of the same service, so its image has to stay on the
+same pin.
+
 ## Moving the pin
 
 Do not move it to a newer bookworm-slim just to pick up security fixes. Check first:

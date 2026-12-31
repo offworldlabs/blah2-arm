@@ -7,7 +7,14 @@ project(blah2)
 include(CMakePrintHelpers)
 include(CTest)
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror -O3 -march=armv8-a+simd")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror -O3")
+# Baseline instruction set: ARMv8+SIMD runs on every 64-bit Pi; x86-64-v2 (SSE4.2,
+# no AVX) runs on any desktop x86 CPU of the last decade. Other CPUs get no -march.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  string(APPEND CMAKE_CXX_FLAGS " -march=armv8-a+simd")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  string(APPEND CMAKE_CXX_FLAGS " -march=x86-64-v2")
+endif()
 
 find_package(Threads REQUIRED)
 find_path(RAPIDJSON_INCLUDE_DIRS "rapidjson/allocators.h")
