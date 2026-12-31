@@ -242,6 +242,9 @@ public:
   /// @return True (peak dBFS reporting is supported on RspDuo).
   bool get_peak_dbfs(double &dbfsA, double &dbfsB) override;
 
+  /// @brief True once the device is initialised and streaming, until teardown.
+  bool ready() const override;
+
 };
 
 #endif

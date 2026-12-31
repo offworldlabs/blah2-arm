@@ -295,6 +295,11 @@ void RspDuo::send_overload_acks()
   }
 }
 
+bool RspDuo::ready() const
+{
+  return device_ready_fg.load();
+}
+
 bool RspDuo::retune(uint32_t _fc, int _gainReductionA, int _gainReductionB,
   int _lnaState, bool &fcChanged)
 {

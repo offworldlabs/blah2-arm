@@ -85,7 +85,12 @@ void Capture::process(IqData *buffer1, IqData *buffer2, c4::yml::NodeRef config,
         int newGainA = 0, newGainB = 0, newLnaState = 0;
         if (sscanf(res->body.c_str(), "%ld,%u,%d,%d,%d",
               &generation, &newFc, &newGainA, &newGainB, &newLnaState) == 5
-            && generation > 0 && generation > lastAppliedRetuneGeneration)
+            && generation > 0 && generation > lastAppliedRetuneGeneration
+            // A pending retune is offered from the moment this thread starts,
+            // which on a restarted blah2 is before the device is open. Wait
+            // for it rather than spend the attempts: three polls 250 ms apart
+            // used to retire the API's live tuning before the device was up.
+            && device->ready())
         {
           if (generation != attemptedRetuneGeneration)
           {
