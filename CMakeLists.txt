@@ -52,6 +52,7 @@ add_executable(blah2
   src/capture/Capture.cpp
   src/capture/Source.cpp
   src/capture/rspduo/RspDuo.cpp
+  src/capture/network/Network.cpp
   src/process/ambiguity/Ambiguity.cpp
   src/process/clutter/WienerHopf.cpp
   src/process/detection/CfarDetector1D.cpp
@@ -78,6 +79,7 @@ target_link_libraries(blah2 PRIVATE
   fftw3
   fftw3_threads
   sdrplay
+  iqstream
 )
 target_include_directories(blah2 PRIVATE RAPIDJSON_INCLUDE_DIRS "rapidjson/allocators.h")
 
@@ -101,6 +103,17 @@ target_link_libraries(blah2_replay PRIVATE
   armadillo
   fftw3
   fftw3_threads
+)
+
+# IQ stream protocol v1 and the server that streams an IqDevice over it.
+# See docs/iq-stream.md. A program using IqStreamServer also compiles
+# src/data/IqData.cpp.
+add_library(iqstream STATIC
+  src/capture/network/IqStream.cpp
+  src/capture/network/IqStreamServer.cpp
+)
+target_link_libraries(iqstream PUBLIC
+  Threads::Threads
 )
 
 # unit tests
@@ -288,6 +301,31 @@ target_link_libraries(testSpectrumFold PRIVATE
 set_target_properties(testSpectrumFold PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
 
+add_executable(testIqStream
+  test/unit/capture/TestIqStream.cpp
+)
+target_link_libraries(testIqStream PRIVATE
+  iqstream
+)
+set_target_properties(testIqStream PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
+add_executable(testNetworkSource
+  test/unit/capture/TestNetworkSource.cpp
+  src/capture/network/Network.cpp
+  src/capture/Source.cpp
+  src/data/IqData.cpp
+)
+# armadillo is linked only to pick up the vcpkg include path, which is
+# where rapidjson lives; RAPIDJSON_INCLUDE_DIRS is NOTFOUND in this build.
+target_link_libraries(testNetworkSource PRIVATE
+  iqstream
+  Threads::Threads
+  armadillo
+)
+set_target_properties(testNetworkSource PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_TEST_UNIT_DIR}")
+
 # TODO: Unsure if will be using CTest.
 add_test(NAME testSpectrumFold COMMAND testSpectrumFold)
 add_test(NAME testIqData COMMAND testIqData)
@@ -300,3 +338,5 @@ add_test(NAME testAmbiguityIndexing COMMAND testAmbiguityIndexing)
 add_test(NAME testCfarHoist COMMAND testCfarHoist)
 add_test(NAME testCpiPipeline COMMAND testCpiPipeline)
 add_test(NAME testStageOrder COMMAND testStageOrder)
+add_test(NAME testIqStream COMMAND testIqStream)
+add_test(NAME testNetworkSource COMMAND testNetworkSource)

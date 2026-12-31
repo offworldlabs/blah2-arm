@@ -76,12 +76,29 @@ short max_b_nr = 0;
 static const double FULL_SCALE_NR = 32767.0;
 std::atomic<short> peak_hold_a_fg{0};
 std::atomic<short> peak_hold_b_fg{0};
-bool run_fg = true;
+std::atomic<bool> run_fg{true};
 bool stats_fg = true;
 bool *capture_fg;
 std::ofstream* saveIqFileLocal;
 IqData *buffer1;
 IqData *buffer2;
+
+void (*RspDuo::fatal_handler)() = nullptr;
+
+// where RspDuo cannot carry on: the fatal handler if one is set, then exit(1)
+[[noreturn]] static void fatal()
+{
+  if (RspDuo::fatal_handler != nullptr)
+  {
+    RspDuo::fatal_handler();
+  }
+  exit(1);
+}
+
+void RspDuo::halt()
+{
+  run_fg = false;
+}
 
 // constructor
 RspDuo::RspDuo(std::string _type, uint32_t _fc,
@@ -91,6 +108,8 @@ RspDuo::RspDuo(std::string _type, uint32_t _fc,
   bool _dabNotch, bool _rfNotch, bool _verbose)
   : Source(_type, _fc, _fs, _path, _saveIq)
 {
+  // runs even if halt() stopped an earlier RspDuo
+  run_fg = true;
   stats_fg = _verbose;
   std::unordered_map<int, int> decimationMap = {
     {2000000, 1},
@@ -201,7 +220,7 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
                         sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success) {
         std::cerr << "Failed to update Tuner A gain: " << sdrplay_api_GetErrorString(err) << std::endl;
         sdrplay_api_Close();
-        exit(1);
+        fatal();
     }
 
     if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_B,
@@ -209,7 +228,7 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
                       sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success) {
         std::cerr << "Failed to update Tuner B gain: " << sdrplay_api_GetErrorString(err) << std::endl;
         sdrplay_api_Close();
-        exit(1);
+        fatal();
     }
 
     // Same re-stage-then-Update pattern as the gain reduction above, and
@@ -230,7 +249,7 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
                       sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success) {
         std::cerr << "Failed to update Tuner A AGC: " << sdrplay_api_GetErrorString(err) << std::endl;
         sdrplay_api_Close();
-        exit(1);
+        fatal();
     }
 
     if ((err = sdrplay_api_Update(chosenDevice->dev, sdrplay_api_Tuner_B,
@@ -238,7 +257,7 @@ void RspDuo::process(IqData *_buffer1, IqData *_buffer2)
                       sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success) {
         std::cerr << "Failed to update Tuner B AGC: " << sdrplay_api_GetErrorString(err) << std::endl;
         sdrplay_api_Close();
-        exit(1);
+        fatal();
     }
   }
 
@@ -445,41 +464,41 @@ void RspDuo::validate() {
     if (nDecimation != 1 && nDecimation != 2 && nDecimation != 4 &&
         nDecimation != 8 && nDecimation != 16 && nDecimation != 32) {
         std::cerr << "Error: Decimation must be in {1, 2, 4, 8, 16, 32}" << std::endl;
-        exit(1);
+        fatal();
     }
 
     // validate fc
     if (fc < 1 || fc > MAX_FREQUENCY_NR) {
         std::cerr << "Error: Frequency must be between 1 and " << 
           MAX_FREQUENCY_NR << std::endl;
-        exit(1);
+        fatal();
     }
 
     // validate agc
     if (agc_bandwidth_nr != 0 && agc_bandwidth_nr != 5 && 
       agc_bandwidth_nr != 50 && agc_bandwidth_nr != 100) {
         std::cerr << "Error: AGC bandwidth must be in {0, 5, 50, 100}" << std::endl;
-        exit(1);
+        fatal();
     }
     if (agc_set_point_nr > 0 || agc_set_point_nr < MIN_AGC_SET_POINT_NR) {
         std::cerr << "Error: AGC set point must be between " << 
           MIN_AGC_SET_POINT_NR << " and 0" << std::endl;
-        exit(1);
+        fatal();
     }
 
     // validate LNA
     if (gain_reduction_nr_a < MIN_GAIN_REDUCTION_NR || gain_reduction_nr_a > MAX_GAIN_REDUCTION_NR) {
         std::cerr << "Error: Gain reduction must be between " << MIN_GAIN_REDUCTION_NR << " and " << MAX_GAIN_REDUCTION_NR << std::endl;
-        exit(1);
+        fatal();
     }
     if (gain_reduction_nr_b < MIN_GAIN_REDUCTION_NR || gain_reduction_nr_b > MAX_GAIN_REDUCTION_NR) {
         std::cerr << "Error: Gain reduction must be between " << MIN_GAIN_REDUCTION_NR << " and " << MAX_GAIN_REDUCTION_NR << std::endl;
-        exit(1);
+        fatal();
     }
     if (lna_state_nr < MIN_LNA_STATE_NR || lna_state_nr > MAX_LNA_STATE_NR) {
         std::cerr << "Error: LNA state must be between " << MIN_LNA_STATE_NR
           << " and " << MAX_LNA_STATE_NR << std::endl;
-        exit(1);
+        fatal();
     }
 
     // validate notch filters
@@ -510,7 +529,7 @@ void RspDuo::open_api()
   {
     std::cerr << "Error: API open failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
-    exit(1);
+    fatal();
   }
   // check api versions match
   if ((err = sdrplay_api_ApiVersion(&ver)) != sdrplay_api_Success)
@@ -518,13 +537,13 @@ void RspDuo::open_api()
     std::cerr << "Error: Set API version failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
   if (ver != SDRPLAY_API_VERSION)
   {
     std::cerr << "Error: API versions do not match, local= " << SDRPLAY_API_VERSION << "API= " << ver << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 }
 
@@ -540,7 +559,7 @@ void RspDuo::get_device()
     std::cerr << "Error: Lock API during device selection failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // fetch list of available devices
@@ -551,7 +570,7 @@ void RspDuo::get_device()
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_UnlockDeviceApi();
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   std::cerr << "[RspDuo] MaxDevs=" << sizeof(devs) / 
@@ -562,7 +581,7 @@ void RspDuo::get_device()
     std::cerr << "Error: No devices found" << std::endl;
     sdrplay_api_UnlockDeviceApi();
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // pick first RSPduo
@@ -580,7 +599,7 @@ void RspDuo::get_device()
     std::cerr << "Error: Could not find RSPduo device to open" << std::endl;
     sdrplay_api_UnlockDeviceApi();
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   chosenDevice = &devs[chosenIdx];
@@ -600,7 +619,7 @@ void RspDuo::get_device()
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_UnlockDeviceApi();
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // unlock api now that device is selected
@@ -609,7 +628,7 @@ void RspDuo::get_device()
     std::cerr << "Error: Unlock device API failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // enable debug logging output
@@ -618,7 +637,7 @@ void RspDuo::get_device()
     std::cerr << "Error: Debug enable failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   return;
@@ -632,7 +651,7 @@ void RspDuo::set_device_parameters()
     std::cout << "Error: sdrplay_api_GetDeviceParams failed " + 
       std::string(sdrplay_api_GetErrorString(err)) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // check for NULL pointer before changing settings
@@ -640,7 +659,7 @@ void RspDuo::set_device_parameters()
   {
     std::cout << "Error: Device parameters pointer is null" << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // set USB mode
@@ -660,7 +679,7 @@ void RspDuo::set_device_parameters()
   {
     std::cerr << "Error: Channel parameters pointer is null" << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 
   // set center frequency
@@ -989,7 +1008,7 @@ void RspDuo::initialise_device()
     std::cerr << "Error: sdrplay_api_Init failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
 }
 
@@ -1001,7 +1020,7 @@ void RspDuo::uninitialise_device()
     std::cerr << "Error: sdrplay_api_Uninit failed " << 
       sdrplay_api_GetErrorString(err) << std::endl;
     sdrplay_api_Close();
-    exit(1);
+    fatal();
   }
   sdrplay_api_ReleaseDevice(chosenDevice);
   sdrplay_api_Close();

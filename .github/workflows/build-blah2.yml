@@ -107,7 +107,7 @@ jobs:
             file "$RUNNER_TEMP/$f" | grep -q "$ELF"
           done
 
-      - name: wait-for-rspduo.sh waits without an RSPduo and returns with one
+      - name: wait-for-rspduo.sh waits without an RSPduo, returns with one, and skips the wait for the Network source
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -119,6 +119,9 @@ jobs:
           echo "$out"
           test "$rc" -eq 124
           echo "$out" | grep -q 'no RSPduo found on USB (vendor 1df7), waiting'
+          out=$(docker run --rm -v "$RUNNER_TEMP/usb-none:/fake:ro" -e USB_SYSFS_ROOT=/fake -e BLAH2_CAPTURE_TYPE=Network "blah2:$TAG" timeout 5 /opt/blah2/wait-for-rspduo.sh 2>&1)
+          echo "$out"
+          echo "$out" | grep -q 'BLAH2_CAPTURE_TYPE=Network: not waiting for a USB RSPduo'
 
       - name: Push blah2 by digest
         id: push

@@ -1,0 +1,181 @@
+/// @file IqStreamServer.h
+/// @class IqStreamServer
+/// @brief Serves one IqDevice to one IQ stream client at a time over TCP.
+/// See docs/iq-stream.md.
+/// @details A client sends HELLO; the server opens the device with it, runs
+/// the device on its own thread, and a pump thread frames what the device
+/// pushes as DATA. A frame's peak levels are the highest the device reported
+/// over the stream's last second: the 1 s peak blah2 reads from a local
+/// RSPduo. Frames wait in a send queue of about one second; when a
+/// slow client lets it fill, frames are dropped (DATA.seq jumps) rather than
+/// ever stalling the device. TUNE calls IqDevice::retune(). One JSON status
+/// line per state change, and every 5 s while streaming, goes to statusOut;
+/// logs go to stderr.
+///
+/// The pump uses IqData, so a program linking this also compiles
+/// src/data/IqData.cpp (which needs the rapidjson headers).
+
+#ifndef IQSTREAMSERVER_H
+#define IQSTREAMSERVER_H
+
+#include "capture/network/IqDevice.h"
+#include "capture/network/IqStream.h"
+
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <ostream>
+#include <stdint.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct pollfd;
+
+namespace iqstream
+{
+
+class IqStreamServer
+{
+public:
+  /// @brief Constructor. Nothing is bound until listen().
+  /// @param device The device to serve; must outlive the server.
+  /// @param listenHost Host name or address to bind, exactly as given.
+  /// @param listenPort TCP port; 0 picks a free one (see port()).
+  /// @param statusOut Where the JSON status lines go.
+  IqStreamServer(IqDevice &device, std::string listenHost, uint16_t listenPort,
+    std::ostream &statusOut = std::cout);
+
+  ~IqStreamServer();
+
+  IqStreamServer(const IqStreamServer &) = delete;
+  IqStreamServer &operator=(const IqStreamServer &) = delete;
+
+  /// @brief Resolve listenHost and bind the first address it gives, with
+  /// SO_REUSEADDR. Never binds an address that was not asked for.
+  /// @param error Set to the reason on failure.
+  /// @return True if listening.
+  bool listen(std::string &error);
+
+  /// @brief The port bound by listen(), 0 before.
+  uint16_t port() const { return boundPort; }
+
+  /// @brief Serve clients until request_stop(). Prints the startup state from
+  /// IqDevice::probe() first and state "stopped" last, after the device is
+  /// stopped and the client closed. Call after a successful listen().
+  void run();
+
+  /// @brief Make run() end the session and return. Async-signal-safe and
+  /// callable from any thread, before or during run().
+  void request_stop();
+
+private:
+  struct Frame
+  {
+    std::vector<uint8_t> bytes;
+    uint32_t nSamples;
+  };
+
+  struct Lingering
+  {
+    int fd;
+    std::chrono::steady_clock::time_point deadline;
+  };
+
+  /// @brief One IqDevice::status() peak reading, as DATA encodes it.
+  struct PeakReading
+  {
+    std::chrono::steady_clock::time_point at;
+    int32_t centiDbA;
+    int32_t centiDbB;
+  };
+
+  void accept_clients();
+  void reject_busy(int fd);
+  void read_client();
+  void handle(const Message &message);
+  void open_device(const Hello &hello);
+  void write_client();
+  void end_session(const std::string &why);
+  void close_client(bool afterError);
+  void linger(int fd);
+  void service_lingering(const pollfd *fds, size_t count);
+  void pump();
+  void drain();
+  void enter_error_state(uint32_t code, const std::string &why);
+  void publish(bool periodic);
+  void wake();
+
+  IqDevice &device;
+  std::string host;
+  uint16_t requestedPort;
+  uint16_t boundPort = 0;
+  std::ostream &statusOut;
+  int listenFd = -1;
+  int wakePipe[2] = {-1, -1};
+  std::atomic<bool> stopRequested{false};
+
+  // Session, on the run() thread.
+  int clientFd = -1;
+  bool streaming = false;
+  std::chrono::steady_clock::time_point acceptedAt;
+  Decoder decoder;
+  Message message;
+  std::vector<uint8_t> readBuffer;
+  std::vector<uint8_t> inflight;
+  size_t inflightSent = 0;
+  uint32_t inflightSamples = 0;
+  std::vector<Lingering> lingering;
+
+  // Device thread and pump.
+  std::unique_ptr<IqData> buffer1;
+  std::unique_ptr<IqData> buffer2;
+  std::thread deviceThread;
+  std::thread pumpThread;
+  std::atomic<bool> deviceDone{false};
+  uint32_t runResult = 0;
+  std::string runDetail;
+  std::atomic<bool> pumpStop{false};
+  /// @brief Last applied TUNE generation (high 32 bits) and the fc it left
+  /// (low 32), stored together so a frame never pairs one with the other's
+  /// previous value.
+  std::atomic<uint64_t> tuning{0};
+  uint64_t nextSeq = 0;
+  bool dropping = false;
+  std::vector<int16_t> scratch;
+  /// @brief The pump's peak readings taken in the last second of this
+  /// stream, oldest first; cleared when a stream opens.
+  std::deque<PeakReading> peakWindow;
+
+  // Send queue, pump to run() thread.
+  std::mutex queueMutex;
+  std::deque<Frame> queue;
+  uint64_t queuedSamples = 0;
+  uint64_t queueLimit = 0;
+
+  // Status.
+  std::string state = "waiting";
+  std::string detail;
+  uint64_t samplesSent = 0;
+  std::atomic<uint64_t> gaps{0};
+  std::atomic<uint64_t> overruns{0};
+  uint64_t overrunsLogged = 0;
+  bool printedOnce = false;
+  std::string lastState;
+  std::string lastDetail;
+  bool lastClient = false;
+  uint32_t lastFs = 0;
+  uint32_t lastFc = 0;
+  std::chrono::steady_clock::time_point nextStatus;
+};
+
+/// @brief Route SIGTERM and SIGINT to server.request_stop(), and ignore
+/// SIGPIPE. For a program's main(); one server per process.
+void install_stop_signals(IqStreamServer &server);
+
+} // namespace iqstream
+
+#endif

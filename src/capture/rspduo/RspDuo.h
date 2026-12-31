@@ -172,6 +172,18 @@ private:
   void send_overload_acks();
 
 public:
+  /// @brief Called where RspDuo cannot carry on, before it exits with
+  /// status 1 (which still follows if the handler returns).
+  /// @details Unset by default, so RspDuo exits as it always has. A program
+  /// that must outlive a device failure sets one that throws.
+  static void (*fatal_handler)();
+
+  /// @brief Make process() return: straight after its set-up if it has not
+  /// reached its control loop yet, else within one 50 ms tick. Thread-safe.
+  /// The next RspDuo constructed runs again.
+  /// @return Void.
+  static void halt();
+
   /// @brief Constructor.
   /// @param fc Center frequency (Hz).
   /// @param path Path to save IQ data.

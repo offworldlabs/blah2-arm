@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <fstream>
 #include <atomic>
+#include <mutex>
 #include "data/IqData.h"
 
 class Source
@@ -34,6 +35,10 @@ protected:
   /// @brief File stream to save IQ data.
   std::ofstream saveIqFile;
 
+  /// @brief Held by open_file() and close_file(), and by a source that
+  /// writes saveIqFile from its own capture thread.
+  std::mutex saveIqMutex;
+
 public:
 
   Source();
@@ -46,6 +51,8 @@ public:
   /// @return The object.
   Source(std::string type, uint32_t fc, uint32_t fs, 
     std::string path, bool *saveIq);
+
+  virtual ~Source() = default;
 
   /// @brief Implement the capture process.
   /// @param buffer1 Buffer for reference samples.

@@ -3,6 +3,7 @@
 /// @author 30hours
 
 #include "capture/Capture.h"
+#include "capture/network/Network.h"
 #include "data/IqCache.h"
 #include "data/IqData.h"
 #include "data/Map.h"
@@ -138,6 +139,13 @@ int main(int argc, char **argv)
   tree["capture"]["fs"] >> fs;
   tree["capture"]["fc"] >> fc;
   tree["capture"]["device"]["type"] >> type;
+  {
+    const char *typeEnv = std::getenv("BLAH2_CAPTURE_TYPE");
+    const bool fromEnv = typeEnv != nullptr && typeEnv[0] != '\0';
+    type = resolve_capture_type(type);
+    std::cout << "Capture type " << type << " (from "
+      << (fromEnv ? "BLAH2_CAPTURE_TYPE" : "config") << ")" << std::endl;
+  }
   tree["save"]["iq"] >> saveIq;
   tree["save"]["path"] >> path;
   tree["capture"]["replay"]["state"] >> state;
