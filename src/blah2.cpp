@@ -357,17 +357,20 @@ int main(int argc, char **argv)
           slot->x->push_back(buffer1->pop_front());
           slot->y->push_back(buffer2->pop_front());
         }
-        buffer1->unlock();
-        buffer2->unlock();
-        timing_helper(slot->timingName, slot->timingTime, slot->time, "extract_buffer");
-
         // Latch a live retune against the CPI it applies to rather than
-        // acting on it here, so the change lands in capture order.
+        // acting on it here, so the change lands in capture order. Read under
+        // the buffer locks: the retune clears the rings and raises the latch
+        // under them too, so the latch goes to the first CPI built from
+        // samples taken after the retune. If that CPI's clutter filter fails,
+        // the latch is handed on to the next one (below).
         slot->fcChanged = g_tuneState.fcChanged.exchange(false);
         if (slot->fcChanged)
         {
           slot->fc = g_tuneState.currentFc.load();
         }
+        buffer1->unlock();
+        buffer2->unlock();
+        timing_helper(slot->timingName, slot->timingTime, slot->time, "extract_buffer");
 
         // Here, before the clutter filter overwrites y and ambiguity drains x.
         if (iqCache)
