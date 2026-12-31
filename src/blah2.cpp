@@ -33,12 +33,15 @@
 #include <chrono>
 #include <sys/time.h>
 #include <signal.h>
+#include <csignal>
 #include <atomic>
 #include <memory>
 #include <iostream>
 #include <cstdlib>
 
 Capture *CAPTURE_POINTER = NULL;
+// Set by signal_callback_handler; acted on by the stop thread in main.
+volatile std::sig_atomic_t STOP_SIGNAL = 0;
 TuneState g_tuneState;
 TuningLog g_tuningLog;
 
@@ -56,6 +59,19 @@ int main(int argc, char **argv)
 {
   // input handling
   signal(SIGTERM, signal_callback_handler);
+  std::thread tStop([] {
+    while (STOP_SIGNAL == 0)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::cout << "Caught signal " << STOP_SIGNAL << std::endl;
+    if (CAPTURE_POINTER != nullptr)
+    {
+      CAPTURE_POINTER->device->kill();
+    }
+    exit(0);
+  });
+  tStop.detach();
   std::string file = getopt_process(argc, argv);
   std::ifstream filePath(file);
   if (!filePath.is_open())
@@ -568,16 +584,11 @@ int main(int argc, char **argv)
   return 0;
 }
 
+// Only async-signal-safe work here: record the signal. The SDK teardown,
+// logging and exit run on an ordinary thread (see main), because calling them
+// from a signal handler can deadlock on a lock the interrupted thread holds.
 void signal_callback_handler(int signum) {
-  std::cout << "Caught signal " << signum << std::endl;
-  if (CAPTURE_POINTER != nullptr)
-  {
-    CAPTURE_POINTER->device->kill();
-  }
-  else
-  {
-    exit(0);
-  }
+  STOP_SIGNAL = signum;
 }
 
 void getopt_print_help()
