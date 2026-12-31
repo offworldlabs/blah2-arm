@@ -69,7 +69,9 @@ function computeBistaticDelay(aircraft, rx, tx) {
 
 function computeBistaticDoppler(aircraft, rx, tx, fc) {
   const alt_ft = aircraft.alt_geom ?? aircraft.alt_baro;
-  if (!aircraft.lat || !aircraft.lon || !alt_ft || !aircraft.gs || !aircraft.track) {
+  // track 0 is due north, a real heading: test for absence, not falsiness.
+  if (!aircraft.lat || !aircraft.lon || !alt_ft || !aircraft.gs
+      || aircraft.track === null || aircraft.track === undefined) {
     return null;
   }
   const alt_m = ft2m(alt_ft);
